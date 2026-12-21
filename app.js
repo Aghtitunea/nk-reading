@@ -19,7 +19,7 @@
   };
 
   // ---------- settings ----------
-  const S = Object.assign({ size: 22, lh: 1.6, spacing: 'wide', bg: '#ffffff', font: 'dys', lang: 'ces', follow: false, rate: 1, tidy: true },
+  const S = Object.assign({ size: 22, lh: 1.6, spacing: 'wide', bg: '#ffffff', font: 'dys', lang: 'ces', follow: false, rate: 1, tidy: true, trLang: 'eng', cvoice: 'buttery', engine: 'claude' },
     store.get('rl.settings', {}));
   const SPACING = { normal: ['0em', '0em'], wide: ['.06em', '.12em'], xwide: ['.12em', '.22em'] };
   const FONTS = {
@@ -37,24 +37,33 @@
     r.setProperty('--reader-font', FONTS[S.font]);
     $('lang').value = S.lang; $('font').value = S.font; $('spacing').value = S.spacing;
     $('lh').value = S.lh; $('bg').value = S.bg; $('size').value = S.size;
+    $('trLang').value = S.trLang; $('cvoice').value = S.cvoice; $('engine').value = S.engine;
     $('follow').checked = !!S.follow; $('rate').value = S.rate; $('tidyOn').checked = !!S.tidy;
     store.set('rl.settings', S);
   }
 
   // ---------- book state ----------
-  const saved = store.get('rl.book', { doc: [], manual: null, pos: null });
+  const uuid = () => (self.crypto && crypto.randomUUID ? crypto.randomUUID()
+    : 'xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx'.replace(/x/g, () => ((Math.random() * 16) | 0).toString(16)));
+  const saved = store.get('rl.book', { doc: [], manual: null, marks: null, pos: null });
   const merger = new RL.Merger({ doc: saved.doc, need: 3 });
-  let manual = saved.manual, pos = saved.pos || null;
+  let marks = Array.isArray(saved.marks) ? saved.marks.slice() : (saved.manual != null ? [saved.manual] : []);   // bookmarked line ids
+  let pos = saved.pos || null;                                  // line at the top of the reader when it was last scrolled
+  const meta = Object.assign({ title: '', author: '', uid: '' }, store.get('rl.meta', {}));
+  if (!meta.uid) meta.uid = uuid();
+  const saveMeta = () => store.set('rl.meta', meta);
   let curId = null, curSet = new Set();
   let running = false, lastBright = 0;
   const tidyMap = store.get('rl.tidy', {});
+  const trMap = store.get('rl.trans', {});            // hash(source text) + ':' + language -> translation
+  let trMode = 'orig';                                // 'orig' | 'tr'
   let saveTimer = 0;
   function persist() {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
       store.set('rl.book', {
-        doc: merger.doc.map(e => ({ id: e.id, text: e.text, n: e.n, conf: e.conf, wh: e.wh, ind: e.ind, page: e.page })),
-        manual, pos,
+        doc: merger.doc.map(e => ({ id: e.id, text: e.text, n: e.n, conf: e.conf, wh: e.wh, ind: e.ind, page: e.page, edge: e.edge })),
+        marks, pos,
       });
     }, 600);
   }
@@ -74,9 +83,12 @@
     }
     return null;
   }
+  const trKey = (src, lang) => RL.hash(src) + ':' + lang;
   function paraDisplayText(b) {
     const raw = RL.paraText(b), t = S.tidy ? tidyMap[RL.hash(raw)] : null;
-    return { raw, text: t || raw, tidy: !!t };
+    const src = t || raw;
+    const tr = trMode === 'tr' && S.trLang !== S.lang ? trMap[trKey(src, S.trLang)] : null;
+    return { raw, src, text: tr || src, tidy: !!t, tr: !!tr, lang: tr ? S.trLang : S.lang };
   }
   function renderReader() {
     const anchor = firstVisible();
@@ -92,14 +104,15 @@
     }
     for (const b of blocks) {
       if (b.page != null) {
-        const d = document.createElement('div'); d.className = 'pg'; d.textContent = String(b.page);
+        const d = document.createElement('div'); d.className = 'pg';
+        d.textContent = b.edge === 'top' ? 'page ' + b.page : 'end of page ' + b.page;
         d.setAttribute('role', 'separator'); d.setAttribute('aria-label', 'Page ' + b.page);
         frag.appendChild(d); continue;
       }
       const p = document.createElement('p');
       const ids = b.segs.map(s => s.id);
       const info = paraDisplayText(b);
-      if (info.tidy) {
+      if (info.tidy || info.tr) {
         const s = document.createElement('span');
         s.className = 'l'; s.dataset.id = ids[0]; s.textContent = info.text;
         ids.forEach(i => spans.set(i, s)); lineEls.push({ el: s, ids }); p.appendChild(s);
@@ -111,7 +124,8 @@
           spans.set(seg.id, s); lineEls.push({ el: s, ids: [seg.id] }); p.appendChild(s);
         });
       }
-      paraEls.push({ el: p, ids, text: info.text });
+      if (info.tr) p.className = 'tr'; else if (trMode === 'tr' && S.trLang !== S.lang && info.src.length > 12) p.className = 'untr';
+      paraEls.push({ el: p, ids, text: info.text, lang: info.lang });
       frag.appendChild(p);
     }
     reader.replaceChildren(frag);
@@ -119,12 +133,12 @@
       const el = spans.get(anchor.L.ids[0]);
       if (el) textPane.scrollTop += el.getBoundingClientRect().top - (textPane.getBoundingClientRect().top + 4) - anchor.off;
     }
-    markLines(); updateLatest(); updateMeta();
+    markLines(); updateLatest(); updateMeta(); updateTrUI();
   }
   function markLines() {
     for (const L of lineEls) {
       L.el.classList.toggle('cur', L.ids.some(i => curSet.has(i)));
-      L.el.classList.toggle('bm', manual != null && L.ids.includes(manual));
+      L.el.classList.toggle('bm', L.ids.some(i => marks.includes(i)));
     }
     paraEls.forEach((P, i) => P.el.classList.toggle('say', i === sayIdx));
   }
@@ -137,8 +151,12 @@
   reader.addEventListener('click', e => {
     const s = e.target.closest('.l'); if (!s) return;
     const id = Number(s.dataset.id);
-    manual = manual === id ? null : id;
-    markLines(); persist();
+    const owner = lineEls.find(L => L.el === s);               // a tidied or translated paragraph is one tappable unit
+    const group = owner ? owner.ids : [id];
+    const had = group.filter(i => marks.includes(i));
+    marks = marks.filter(i => !group.includes(i));
+    if (!had.length) marks.push(group[0]);
+    markLines(); persist(); chip(had.length ? 'Bookmark removed' : 'Bookmark added \u00b7 see \u2691 Book', 1800);
   });
   ['touchstart', 'wheel', 'pointerdown', 'keydown'].forEach(ev =>
     textPane.addEventListener(ev, () => { lastUserTouch = Date.now(); }, { passive: true }));
@@ -146,7 +164,7 @@
   textPane.addEventListener('scroll', () => {
     updateLatest();
     clearTimeout(posTimer);
-    posTimer = setTimeout(() => { const a = firstVisible(); if (a) { pos = a.L.ids[0]; persist(); } }, 500);
+    posTimer = setTimeout(() => { const a = firstVisible(); if (a) { pos = a.L.ids[0]; persist(); } updateMeta(); }, 500);
   }, { passive: true });
 
   // "Scan position" button: shown only when the line being scanned is out of view; the text never jumps by itself.
@@ -172,13 +190,20 @@
     chipEl.textContent = t;
     if (holdMs) chipHold = Date.now() + holdMs;
   }
-  let lastEvent = '', lastEventAt = 0, framePage = null, lastPage = null;
+  let lastEvent = '', lastEventAt = 0, framePage = null, lastPage = null, stripPage = null;
   function note(msg) { lastEvent = msg; lastEventAt = Date.now(); updateMeta(); }
   function updateMeta() {
     const lines = merger.doc.filter(e => e.page == null).length;
     const pg = new Set(merger.doc.filter(e => e.page != null).map(e => e.page)).size;
-    const where = framePage != null ? 'Page ' + framePage + ' in view'
-      : (lastPage != null ? 'Last page seen: ' + lastPage : 'No page number seen yet');
+    let where;
+    const fv = running ? null : firstVisible();
+    const refId = running ? curId : (fv ? fv.L.ids[0] : curId);
+    const ri = refId != null ? merger.doc.findIndex(e => e.id === refId) : -1;
+    const pa = ri >= 0 ? RL.pageAt(merger.doc, ri) : null;
+    if (framePage != null) where = 'Page ' + framePage + ' in view';
+    else if (stripPage && Date.now() - stripPage.at < 5000) where = 'Page ' + stripPage.n + ' in view';
+    else if (pa) where = 'Page ' + (pa.how === 'after' || pa.how === 'before' ? '~' : '') + pa.page + (running ? ' (scan position)' : '');
+    else where = lastPage != null ? 'Last page seen: ' + lastPage : 'No page number seen yet';
     $('metaPage').textContent = where + ' \u00b7 ' + lines + ' lines' + (pg ? ' \u00b7 ' + pg + ' pages' : '');
     $('metaMsg').textContent = Date.now() - lastEventAt < 6000 ? lastEvent : '';
   }
@@ -186,7 +211,9 @@
 
   // ---------- settings sheet ----------
   const sheetOpen = () => !$('sheet').hidden;
+  const bookOpenNow = () => !$('bookSheet').hidden;
   function setSheet(open) {
+    if (open) $('bookSheet').hidden = true;
     $('sheet').hidden = !open;
     $('app').classList.toggle('settings', open);
     if (open) {
@@ -207,18 +234,21 @@
   $('bg').onchange = e => { S.bg = e.target.value; applySettings(); };
   $('follow').onchange = e => { S.follow = e.target.checked; applySettings(); };
   $('rate').oninput = e => { S.rate = Number(e.target.value); applySettings(); };
+  $('cvoice').onchange = e => { S.cvoice = e.target.value; applySettings(); };
+  $('engine').onchange = e => { S.engine = e.target.value; applySettings(); stopReading(); updateVoiceUI(); };
+  $('trLang').onchange = e => { S.trLang = e.target.value; applySettings(); updateTrUI(); if (trMode === 'tr') renderReader(); };
   $('tidyOn').onchange = e => { S.tidy = e.target.checked; applySettings(); renderReader(); };
   $('lang').onchange = async e => {
     S.lang = e.target.value; applySettings(); stopReading();
     if (!merger.doc.length) renderReader();
+    updateTrUI();
     ensureWorker(true).catch(err => chip('Could not load OCR: ' + err.message, 6000));
   };
   $('toBm').onclick = () => {
-    const id = manual != null ? manual : curId;
-    if (id != null) scrollToId(id); else chip('No bookmark yet. Tap a line to set one.', 2500);
+    openBook();
   };
   function fullText() {
-    return RL.reflow(merger.doc).map(b => b.page != null ? '\u2014 ' + b.page + ' \u2014' : paraDisplayText(b).text).join('\n\n');
+    return RL.reflow(merger.doc).map(b => b.page != null ? '\u2014 ' + (b.edge === 'top' ? 'page ' : 'end of page ') + b.page + ' \u2014' : paraDisplayText(b).text).join('\n\n');
   }
   $('copy').onclick = async () => {
     try { await navigator.clipboard.writeText(fullText()); $('info').textContent = 'Copied.'; }
@@ -228,15 +258,164 @@
   $('clear').onclick = () => {
     if (!clearArmed) { clearArmed = true; $('clear').textContent = 'Tap again to delete'; setTimeout(() => { clearArmed = false; $('clear').textContent = 'Clear saved book'; }, 3000); return; }
     stopReading();
-    merger.doc.length = 0; merger.pending.length = 0; manual = null; curId = null; pos = null; curSet = new Set();
+    merger.doc.length = 0; merger.pending.length = 0; marks = []; curId = null; pos = null; curSet = new Set();
     Object.keys(tidyMap).forEach(k => delete tidyMap[k]); store.set('rl.tidy', tidyMap);
+    Object.keys(trMap).forEach(k => delete trMap[k]); store.set('rl.trans', trMap); trMode = 'orig';
     framePage = lastPage = null;
     renderReader(); persist(); clearArmed = false; $('clear').textContent = 'Clear saved book'; $('info').textContent = 'Cleared.';
   };
 
+  // ---------- book: title, bookmarks, EPUB / text export, import ----------
+  const dlCap = useCap('downloads');
+  const docIndex = id => merger.doc.findIndex(e => e.id === id);
+  function pageLabel(i) {
+    const pa = RL.pageAt(merger.doc, i);
+    return pa ? (pa.how === 'after' || pa.how === 'before' ? '~' : '') + pa.page : null;
+  }
+  function liveMarks() { return marks.filter(id => docIndex(id) >= 0); }
+  function fillBook() {
+    $('bTitle').value = meta.title; $('bAuthor').value = meta.author;
+    const list = $('bmList'); list.replaceChildren();
+    const rows = liveMarks().map(id => ({ id, i: docIndex(id) })).sort((a, b) => a.i - b.i);
+    if (!rows.length) {
+      const p = document.createElement('p'); p.className = 'small';
+      p.textContent = 'No bookmarks yet. Tap any line or paragraph in the text to set one; tap it again to remove it.';
+      list.appendChild(p);
+    }
+    for (const r of rows) {
+      const div = document.createElement('div'); div.className = 'bmrow';
+      const t = document.createElement('span'); t.className = 't';
+      const pl = pageLabel(r.i);
+      const b = document.createElement('b'); b.textContent = pl ? 'p. ' + pl : '\u2691'; t.append(b, merger.doc[r.i].text);
+      const go = document.createElement('button'); go.className = 'btn'; go.type = 'button'; go.textContent = 'Go';
+      go.onclick = () => { closeBook(); scrollToId(r.id); };
+      const rm = document.createElement('button'); rm.className = 'btn'; rm.type = 'button'; rm.textContent = 'Remove'; rm.setAttribute('aria-label', 'Remove bookmark');
+      rm.onclick = () => { marks = marks.filter(m => m !== r.id); markLines(); persist(); fillBook(); };
+      div.append(t, go, rm); list.appendChild(div);
+    }
+    const lines = merger.doc.filter(e => e.page == null).length;
+    $('toStop').disabled = pos == null || !spans.get(pos);
+    $('bookInfo').textContent = lines + ' lines in this book, saved automatically in this browser' + (marks.length ? '; ' + liveMarks().length + ' bookmark' + (liveMarks().length === 1 ? '' : 's') : '') + '.';
+    $('askReplace').hidden = true; pendingBook = null;
+  }
+  function openBook() {
+    setSheet(false);
+    $('bookSheet').hidden = false; $('app').classList.add('settings');
+    if (running) chip('Scanning is paused while the book panel is open', 1);
+    fillBook();
+  }
+  function closeBook() { $('bookSheet').hidden = true; $('app').classList.remove('settings'); chipHold = 0; sizeOverlay(); }
+  $('bookClose').onclick = closeBook;
+  $('bTitle').oninput = e => { meta.title = e.target.value; saveMeta(); };
+  $('bAuthor').oninput = e => { meta.author = e.target.value; saveMeta(); };
+  $('toStop').onclick = () => { if (pos != null && spans.get(pos)) { closeBook(); scrollToId(pos); } };
+
+  function fileBase() {
+    const t = (meta.title || '').normalize('NFC').replace(/[^\p{L}\p{N} ._-]/gu, '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    return t || 'NK_Reading';
+  }
+  function exportBlocks() {
+    const blocks = RL.reflow(merger.doc);
+    blocks.forEach(b => { if (b.segs) { const t = S.tidy && tidyMap[RL.hash(RL.paraText(b))]; if (t) b.text = t; } });
+    return blocks;
+  }
+  function bookState() {
+    const tidy = {};
+    RL.reflow(merger.doc).filter(b => b.segs).forEach(b => { const h = RL.hash(RL.paraText(b)); if (tidyMap[h]) tidy[h] = tidyMap[h]; });
+    return { title: meta.title, author: meta.author, lang: S.lang, uid: meta.uid, marks: liveMarks(), pos: pos != null && docIndex(pos) >= 0 ? pos : null, tidy,
+      doc: merger.doc.map(e => ({ id: e.id, text: e.text, n: e.n, conf: e.conf, wh: e.wh, ind: e.ind, page: e.page, edge: e.edge })) };
+  }
+  function makeEpub() {
+    const st = bookState();
+    const info = st.marks.map(id => { const i = docIndex(id); return { id, page: pageLabel(i), snippet: merger.doc[i].text.slice(0, 80) }; })
+      .sort((a, b) => docIndex(a.id) - docIndex(b.id));
+    const stopped = st.pos != null ? { page: pageLabel(docIndex(st.pos)) } : null;
+    return RL.buildEpub({ title: st.title, author: st.author, lang: LANGS[S.lang].two, uid: st.uid, blocks: exportBlocks(),
+      marks: st.marks, pos: st.pos, bookmarkInfo: info, stoppedInfo: stopped, state: st });
+  }
+  function makeText() {
+    const head = (meta.title ? meta.title + '\n' + (meta.author ? meta.author + '\n' : '') + '\n' : '');
+    return head + exportBlocks().map(b => b.page != null ? '[' + (b.edge === 'top' ? 'page ' : 'end of page ') + b.page + ']'
+      : (marks.some(m => b.segs.some(sg => sg.id === m)) ? '\u2691 ' : '') + (b.text != null ? b.text : RL.paraText(b))).join('\n\n') + '\n';
+  }
+  async function saveFile(name, blob) {
+    const dl = await dlCap;
+    if (dl) {
+      try { await dl.save({ filename: name, data: blob }); return 'ok'; }
+      catch (e) {
+        if (e && e.code === 'declined') return 'declined';
+        if (e && e.code === 'rate_limited') return 'rate';
+        /* otherwise fall through to a normal download */
+      }
+    }
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.style.display = 'none';
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 20000);
+    return 'ok';
+  }
+  const saveMsg = (r, name) => r === 'ok' ? 'Saved as ' + name + '. If nothing appeared, look in your Downloads or Files app.'
+    : r === 'declined' ? 'Save cancelled.' : 'Too many saves in a row, try again in a minute.';
+  $('saveEpub').onclick = async () => {
+    if (!merger.doc.length) { $('bookInfo').textContent = 'There is no text to save yet.'; return; }
+    try {
+      const name = fileBase() + '.epub';
+      $('bookInfo').textContent = saveMsg(await saveFile(name, new Blob([makeEpub()], { type: 'application/epub+zip' })), name);
+      if (!meta.title) $('bookInfo').textContent += ' Tip: give the book a title above first, so the file is named after it.';
+    } catch (e) { $('bookInfo').textContent = 'Could not save: ' + (e && e.message ? e.message : e); }
+  };
+  $('saveTxt').onclick = async () => {
+    if (!merger.doc.length) { $('bookInfo').textContent = 'There is no text to save yet.'; return; }
+    const name = fileBase() + '.txt';
+    try { $('bookInfo').textContent = saveMsg(await saveFile(name, new Blob([makeText()], { type: 'text/plain;charset=utf-8' })), name) + ' (plain text has page marks, but no way to keep bookmarks; use EPUB for that)'; }
+    catch (e) { $('bookInfo').textContent = 'Could not save: ' + (e && e.message ? e.message : e); }
+  };
+  try {
+    const probe = new File([new Uint8Array(1)], 'a.epub', { type: 'application/epub+zip' });
+    if (navigator.share && navigator.canShare && navigator.canShare({ files: [probe] })) $('shareBook').hidden = false;
+  } catch (e) { /* no file sharing */ }
+  $('shareBook').onclick = async () => {
+    if (!merger.doc.length) return;
+    try {
+      const f = new File([makeEpub()], fileBase() + '.epub', { type: 'application/epub+zip' });
+      await navigator.share({ files: [f], title: meta.title || 'NK_Reading' });
+    } catch (e) { if (!e || e.name !== 'AbortError') $('bookInfo').textContent = 'Sharing is not possible here: ' + (e && e.message ? e.message : e); }
+  };
+
+  let pendingBook = null;
+  function applyBook(st) {
+    stopReading();
+    merger.doc = st.doc.filter(e => e && Number.isFinite(e.id) && typeof e.text === 'string');
+    merger.pending.length = 0; merger.lastVisible = []; merger.pageVotes.clear(); merger.hint = 0;
+    merger.nextId = merger.doc.reduce((m, e) => Math.max(m, e.id + 1), 1);
+    marks = (st.marks || []).filter(id => docIndex(id) >= 0); pos = st.pos != null && docIndex(st.pos) >= 0 ? st.pos : null;
+    meta.title = st.title || ''; meta.author = st.author || ''; meta.uid = st.uid || uuid(); saveMeta();
+    if (st.lang && LANGS[st.lang]) S.lang = st.lang;
+    Object.keys(tidyMap).forEach(k => delete tidyMap[k]); Object.assign(tidyMap, st.tidy || {}); store.set('rl.tidy', tidyMap);
+    trMode = 'orig'; curId = null; curSet = new Set(); framePage = lastPage = stripPage = null;
+    applySettings(); renderReader(); persist();
+    fillBook();
+    if (pos != null) { const el = spans.get(pos); if (el) textPane.scrollTop += el.getBoundingClientRect().top - (textPane.getBoundingClientRect().top + 4); }
+    $('bookInfo').textContent = 'Opened \u201c' + (meta.title || 'book') + '\u201d: ' + merger.doc.filter(e => e.page == null).length + ' lines, ' + marks.length + ' bookmark' + (marks.length === 1 ? '' : 's') + '.';
+  }
+  $('openBook').onchange = async ev => {
+    const f = ev.target.files && ev.target.files[0]; ev.target.value = '';
+    if (!f) return;
+    try {
+      const st = await RL.parseEpub(new Uint8Array(await f.arrayBuffer()));
+      if (st.foreign) { $('bookInfo').textContent = 'This EPUB (' + (st.title || f.name) + ') was not saved by NK_Reading, so it has no scanned text, pages or bookmarks to restore.'; return; }
+      if (!Array.isArray(st.doc)) throw new Error('the book data is damaged');
+      if (merger.doc.length) {
+        pendingBook = st;
+        $('askMsg').textContent = 'This browser already holds a book (' + merger.doc.filter(e => e.page == null).length + ' lines). Opening \u201c' + (st.title || f.name) + '\u201d replaces it. Save the current one as EPUB first if you want to keep it.';
+        $('askReplace').hidden = false;
+      } else applyBook(st);
+    } catch (e) { $('bookInfo').textContent = 'Could not open this file: ' + (e && e.message ? e.message : e); }
+  };
+  $('doReplace').onclick = () => { if (pendingBook) { const st = pendingBook; pendingBook = null; $('askReplace').hidden = true; applyBook(st); } };
+  $('noReplace').onclick = () => { pendingBook = null; $('askReplace').hidden = true; };
+
   // ---------- AI tidy (only when running as a Claude artifact) ----------
   let sampleFn = null;
-  useCap('sample').then(s => { sampleFn = s; $('tidyRow').hidden = !s; $('tidyBtnRow').hidden = !s; });
+  useCap('sample').then(s => { sampleFn = s; $('tidyRow').hidden = !s; $('tidyBtnRow').hidden = !s; updateTrUI(); });
   $('tidyBtn').onclick = async () => {
     if (!sampleFn) return;
     const paras = RL.reflow(merger.doc).filter(b => b.segs).map(RL.paraText);
@@ -275,11 +454,86 @@
     } finally { btn.disabled = false; }
   };
 
+  // ---------- translation (Claude when available, else the browser's own translator) ----------
+  const nativeTr = typeof self.Translator === 'function';
+  let trBusy = false;
+  function sourceTexts() {
+    return [...new Set(RL.reflow(merger.doc).filter(b => b.segs).map(b => { const raw = RL.paraText(b); return (S.tidy && tidyMap[RL.hash(raw)]) || raw; }))];
+  }
+  function missingTr() { return sourceTexts().filter(t => t.length > 12 && !trMap[trKey(t, S.trLang)]); }
+  function updateTrUI() {
+    const same = S.trLang === S.lang, can = !!(sampleFn || nativeTr);
+    $('trSeg').hidden = same || !can || !merger.doc.length;
+    $('trO').classList.toggle('on', trMode === 'orig'); $('trT').classList.toggle('on', trMode === 'tr');
+    const miss = trMode === 'tr' && !same ? missingTr().length : 0;
+    $('trT').textContent = trBusy ? 'Translating\u2026' : 'Translation' + (miss ? ' \u00b7 ' + miss + ' new' : '');
+    $('trNote').textContent = same ? 'Pick a language different from the book\u2019s to translate it.'
+      : !can ? 'Translation needs Claude (when this runs as an artifact) or a browser with a built-in translator. Neither is available here.'
+      : (sampleFn ? 'Translated by Claude (the text is sent to Claude). ' : 'Translated by your browser, on the device. ') + 'The original is always kept; switch with Original / Translation above the text.';
+  }
+  async function translateMissing() {
+    const todo = missingTr(); if (!todo.length) return 0;
+    trBusy = true; updateTrUI();
+    const from = LANGS[S.lang], to = LANGS[S.trLang]; let done = 0;
+    const put = (src, out) => {
+      if (typeof out !== 'string' || !out.trim()) return;
+      const r = out.length / Math.max(1, src.length);
+      if (r < 0.2 || r > 5) return;                         // an answer of absurd length is not a translation of this paragraph
+      trMap[trKey(src, S.trLang)] = out.trim(); done++;
+    };
+    try {
+      if (sampleFn) {
+        const batches = []; let cur = [], len = 0;
+        for (const t of todo) { if (len + t.length > 4000 && cur.length) { batches.push(cur); cur = []; len = 0; } cur.push(t); len += t.length; }
+        if (cur.length) batches.push(cur);
+        for (let b = 0; b < batches.length; b++) {
+          chip('Translating ' + (b + 1) + ' of ' + batches.length + '\u2026', 1500);
+          const batch = batches[b];
+          const prompt = 'Translate these paragraphs of a printed book from ' + from.name + ' to ' + to.name + '. They come from camera OCR, so repair obvious OCR slips silently where the meaning is clear. ' +
+            'Keep the paragraphs one to one and in the same order. Do not summarise, add or leave out anything; if a paragraph is cut off, keep it cut off.\n' +
+            'Return ONLY a JSON array of exactly ' + batch.length + ' strings.\n\n' + JSON.stringify(batch);
+          const out = await sampleFn.json(prompt, { modelTier: 'default' });
+          if (!Array.isArray(out) || out.length !== batch.length) throw new Error('Unexpected answer from Claude');
+          out.forEach((t, i) => put(batch[i], t));
+        }
+      } else if (nativeTr) {
+        const opts = { sourceLanguage: from.two, targetLanguage: to.two };
+        const av = self.Translator.availability ? await self.Translator.availability(opts) : 'available';
+        if (av === 'unavailable') throw new Error('this browser cannot translate ' + from.name + ' to ' + to.name);
+        const t = await self.Translator.create(opts);
+        for (const x of todo) put(x, await t.translate(x));
+      }
+      store.set('rl.trans', trMap);
+    } finally { trBusy = false; }
+    return done;
+  }
+  async function showTranslation() {
+    if (trBusy) return;
+    try {
+      stopReading();
+      const n = await translateMissing();
+      trMode = 'tr'; renderReader();
+      if (n) chip('Translated ' + n + ' paragraph' + (n === 1 ? '' : 's'), 3000);
+    } catch (e) {
+      trMode = missingTr().length === sourceTexts().filter(t => t.length > 12).length ? 'orig' : 'tr';
+      renderReader();
+      const m = e && e.code === 'not_granted' ? 'Translation is not allowed here.' : e && e.code === 'rate_limited' ? 'Too many requests, try again in a minute.'
+        : 'Could not translate: ' + (e && e.message ? e.message : e);
+      chip(m, 6000); note(m);
+    }
+  }
+  $('trO').onclick = () => { if (trMode !== 'orig') { stopReading(); trMode = 'orig'; renderReader(); } };
+  $('trT').onclick = showTranslation;
+
   // ---------- read aloud ----------
   const synth = 'speechSynthesis' in window ? window.speechSynthesis : null;
   let voices = [], claudeTTS = null, reading = null;
   if (synth) { voices = synth.getVoices(); synth.onvoiceschanged = () => { voices = synth.getVoices(); }; }
-  useCap('tts').then(t => { claudeTTS = t; });
+  useCap('tts').then(t => { claudeTTS = t; updateVoiceUI(); });
+  function updateVoiceUI() {
+    $('cvRow').hidden = !claudeTTS || S.engine === 'device';
+    $('engRow').hidden = !(claudeTTS && synth);
+  }
   function pickVoice(two) {
     const m = voices.filter(v => v.lang && v.lang.toLowerCase().replace('_', '-').split('-')[0] === two);
     return m.find(v => v.localService) || m[0] || null;
@@ -299,23 +553,26 @@
       synth.speak(u);
     });
   }
-  async function speakText(text, token) {
-    const L = LANGS[S.lang];
-    const voice = synth ? pickVoice(L.two) : null;
-    if (voice) {
-      for (const c of chunkText(text, 200)) { if (token.stop) return; await deviceSpeak(c, voice, L); }
-      return;
-    }
-    if (claudeTTS) {
-      for (const c of chunkText(text, 1500)) {
+  async function speakText(text, token, lang) {
+    const L = LANGS[lang || S.lang];
+    const chunks = chunkText(text, 1500); let i = 0;
+    // Claude's own voice first (far better than the device voices); the device voice is only the fallback
+    if (claudeTTS && S.engine !== 'device' && !token.claudeFailed) {
+      for (; i < chunks.length; i++) {
         if (token.stop) return;
-        try { await claudeTTS.speak(c, { language: L.two, rate: Math.min(1.5, Math.max(0.7, S.rate)) }); }
+        try { await claudeTTS.speak(chunks[i], { language: L.two, rate: Math.min(1.5, Math.max(0.7, S.rate)), voice: S.cvoice }); }
         catch (e) {
           if (e && e.code === 'viewer_stopped') { token.stop = true; return; }
-          if (e && e.code === 'rate_limited') { chip('Voice limit reached, try again in a minute', 5000); token.stop = true; return; }
-          const err = new Error('voice'); err.code = 'no_voice'; throw err;
+          token.claudeFailed = true;
+          chip(e && e.code === 'rate_limited' ? 'Claude voice limit reached, switching to the device voice' : 'Claude voice is unavailable, switching to the device voice', 5000);
+          break;
         }
       }
+      if (i >= chunks.length) return;
+    }
+    const voice = synth ? pickVoice(L.two) : null;
+    if (voice) {
+      for (const c of chunkText(chunks.slice(i).join(' '), 200)) { if (token.stop) return; await deviceSpeak(c, voice, L); }
       return;
     }
     const err = new Error('no voice'); err.code = 'no_voice'; throw err;
@@ -329,7 +586,6 @@
     sayIdx = -1; setSpeakUI(false); markLines();
   }
   function readStartIndex() {
-    if (manual != null) { const i = paraEls.findIndex(P => P.ids.includes(manual)); if (i >= 0) return i; }
     const top = textPane.getBoundingClientRect().top + 12;
     return Math.max(0, paraEls.findIndex(P => P.el.getBoundingClientRect().bottom > top));
   }
@@ -342,12 +598,13 @@
         sayIdx = i; markLines();
         const r = paraEls[i].el.getBoundingClientRect(), pr = textPane.getBoundingClientRect();
         if (r.top < pr.top || r.bottom > pr.bottom) scrollToEl(paraEls[i].el, 0.15);
-        await speakText(paraEls[i].text, token);
+        await speakText(paraEls[i].text, token, paraEls[i].lang);
       }
     } catch (e) {
       if (e && e.code === 'no_voice') {
-        $('info').textContent = 'No ' + LANGS[S.lang].name + ' voice is available here. Install one in your device settings (text-to-speech / spoken content).';
-        chip('No ' + LANGS[S.lang].name + ' voice on this device', 5000);
+        const nm = LANGS[(paraEls[sayIdx] && paraEls[sayIdx].lang) || S.lang].name;
+        $('info').textContent = 'No ' + nm + ' voice is available here. Install one in your device settings (text-to-speech / spoken content).';
+        chip('No ' + nm + ' voice on this device', 5000);
       }
     }
     if (reading === token) stopReading();
@@ -415,6 +672,58 @@
     return out;
   }
 
+
+  // ---------- page numbers in the corners and at the bottom/top, read in separate strips ----------
+  const STRIP = 0.15;                                     // height of the top and bottom strips, as a fraction of the visible picture
+  const stripC = document.createElement('canvas'), stripX = stripC.getContext('2d', { willReadFrequently: true });
+  let stripTick = 0;
+  function plausiblePage(n) {
+    const ps = merger.doc.filter(e => e.page != null).map(e => e.page);
+    return !ps.length || ps.some(p => Math.abs(p - n) <= 60);
+  }
+  /** OCR the top and bottom strip of `src` (video or image) stacked on one canvas; returns page-number candidates. */
+  async function readPageStrips(src, vis) {
+    const k = Math.min(1, 1300 / vis.w), W = Math.max(8, Math.round(vis.w * k)), h = Math.max(8, Math.round(vis.h * STRIP * k)), gap = 30;
+    stripC.width = W; stripC.height = h * 2 + gap;
+    stripX.fillStyle = '#fff'; stripX.fillRect(0, 0, W, stripC.height);
+    stripX.drawImage(src, vis.x, vis.y, vis.w, vis.h * STRIP, 0, 0, W, h);
+    stripX.drawImage(src, vis.x, vis.y + vis.h * (1 - STRIP), vis.w, vis.h * STRIP, 0, h + gap, W, h);
+    const w = await ensureWorker();
+    let data;
+    try { await w.setParameters({ tessedit_pageseg_mode: '11' }); } catch (e) { /* keep the default mode */ }
+    try { ({ data } = await w.recognize(stripC, {}, { blocks: true })); }
+    finally { try { await w.setParameters({ tessedit_pageseg_mode: '3' }); } catch (e) { /* ignore */ } }
+    let ls = data.lines;
+    if (!ls && data.blocks) ls = data.blocks.flatMap(b => b.paragraphs.flatMap(p => p.lines));
+    const best = {};
+    for (const l of ls || []) {
+      const text = String(l.text || '').replace(/\s+/g, ' ').trim();
+      if (!text || !l.bbox) continue;
+      const cy = (l.bbox.y0 + l.bbox.y1) / 2;
+      const edge = cy < h + gap / 2 ? 'top' : 'bottom';
+      if (cy > h && cy < h + gap) continue;
+      const ws = (l.words || []).filter(x => x && x.text && x.text.trim() && x.bbox);
+      const cf = ws.length ? ws.reduce((a, x) => a + (x.confidence == null ? 90 : x.confidence), 0) / ws.length : (l.confidence == null ? 90 : l.confidence);
+      let n = RL.pageNumber(text);
+      if (n == null && ws.length >= 2 && ws.length <= 7) {          // running header/footer such as "27  KAPITOLA PRVNI" or "Title 27"
+        const a = ws[0], z = ws[ws.length - 1];
+        if (/^\d{1,4}$/.test(a.text) && a.bbox.x1 < W * 0.22) n = Number(a.text);
+        else if (/^\d{1,4}$/.test(z.text) && z.bbox.x0 > W * 0.78) n = Number(z.text);
+      }
+      if (!(n > 0 && n < 10000) || cf < 60 || !plausiblePage(n)) continue;
+      if (!best[edge] || cf > best[edge].conf) best[edge] = { n, edge, conf: cf };
+    }
+    return Object.values(best);
+  }
+  function applyPageSeen(c, once) {
+    const r = merger.notePage(c.n, c.edge, once ? Math.max(c.conf, 90) : c.conf);
+    if (r.status === 'added' || r.status === 'known') { stripPage = { n: c.n, edge: c.edge, at: Date.now() }; lastPage = c.n; }   // only confirmed numbers are shown
+    if (r.status === 'added') { note('Page ' + c.n + ' registered (' + (c.edge === 'top' ? 'top' : 'bottom') + ' of the page)'); renderReader(); persist(); }
+    else if (r.status === 'noanchor') note('Page ' + c.n + ' seen, but no text of this page is read yet');
+    else if (r.status === 'known' && stripPage) updateMeta();
+    return r;
+  }
+
   // ---------- overlay: scan frame and boxes ----------
   const FR = { x: 0.05, y: 0.08 };          // inset of the scan frame inside the camera view
   const ov = $('ov'), octx = ov.getContext('2d');
@@ -430,6 +739,11 @@
     octx.fillStyle = 'rgba(0,0,0,.32)';
     octx.beginPath(); octx.rect(0, 0, W, H); octx.rect(g.x, g.y, g.w, g.h); octx.fill('evenodd');
     octx.strokeStyle = 'rgba(255,255,255,.95)'; octx.lineWidth = 3 * d; octx.lineCap = 'round';
+    octx.save(); octx.setLineDash([6 * d, 5 * d]); octx.strokeStyle = 'rgba(255,255,255,.55)'; octx.lineWidth = 1.5 * d;
+    octx.strokeRect(2 * d, 2 * d, W - 4 * d, H * STRIP); octx.strokeRect(2 * d, H * (1 - STRIP), W - 4 * d, H * STRIP - 2 * d);
+    octx.fillStyle = 'rgba(255,255,255,.85)'; octx.font = (11 * d) + 'px system-ui,sans-serif';
+    octx.fillText('page no.', 8 * d, 16 * d); octx.fillText('page no.', 8 * d, H - 8 * d);
+    octx.restore();
     const c = 24 * d;
     [[g.x, g.y, 1, 1], [g.x + g.w, g.y, -1, 1], [g.x, g.y + g.h, 1, -1], [g.x + g.w, g.y + g.h, -1, -1]].forEach(([x, y, sx, sy]) => {
       octx.beginPath(); octx.moveTo(x + sx * c, y); octx.lineTo(x, y); octx.lineTo(x, y + sy * c); octx.stroke();
@@ -512,34 +826,41 @@
     lastBright = bright / g.length;
     return g;
   }
-  /** Motion between two tiny frames 150 ms apart, i.e. how much the picture moves right now. */
-  async function isShaky() {
-    const a = grab(); await wait(150); const b = grab();
-    let diff = 0;
-    for (let i = 0; i < a.length; i++) diff += Math.abs(a[i] - b[i]);
-    return diff / a.length > 10;
+  /** How much the picture moved since the last tick (mean difference of two tiny frames, 0..255). No waiting involved. */
+  let prevTiny = null, skips = 0;
+  function motion() {
+    const a = grab(); let diff = 0;
+    if (prevTiny) { for (let i = 0; i < a.length; i++) diff += Math.abs(a[i] - prevTiny[i]); diff /= a.length; }
+    prevTiny = a;
+    return diff;
   }
   /** Where the visible camera view and the scan frame sit inside the raw video frame. */
   function liveGeom(vw, vh) {
     const W = ov.width, H = ov.height, s = Math.max(W / vw, H / vh);
     const visW = W / s, visH = H / s, vx = (vw - visW) / 2, vy = (vh - visH) / 2;
     const mx = visW * FR.x, my = visH * FR.y;
-    return { s, ox: -vx * s, oy: -vy * s, crop: { x: vx + mx, y: vy + my, w: visW - 2 * mx, h: visH - 2 * my } };
+    return { s, ox: -vx * s, oy: -vy * s, vis: { x: vx, y: vy, w: visW, h: visH }, crop: { x: vx + mx, y: vy + my, w: visW - 2 * mx, h: visH - 2 * my } };
   }
 
   async function tick() {
     if (!running) return;
     try {
       const vw = video.videoWidth, vh = video.videoHeight;
-      if (vw && ov.width && !sheetOpen()) {
-        if (await isShaky()) chip('Hold steady');
+      if (vw && ov.width && !sheetOpen() && !bookOpenNow()) {
+        // A normal hand tremor is fine: the voting in the merger copes with it. Only a violent swing is skipped, and never more than twice in a row.
+        if (motion() > 32 && skips < 2) { skips++; chip('Moving a lot, reading as soon as it calms a little'); }
         else {
+          skips = 0;
           const g = liveGeom(vw, vh), c = g.crop;
           const k = Math.min(1, 1400 / c.w);            // OCR sees exactly the area inside the frame
           oc.width = Math.round(c.w * k); oc.height = Math.round(c.h * k);
           octx2.drawImage(video, c.x, c.y, c.w, c.h, 0, 0, oc.width, oc.height);
           const lines = await recognizeLines(oc);
           if (running) handle(merger.push(lines, { allowPartial: false }), { kind: 'live', k, cx: c.x, cy: c.y, s: g.s, ox: g.ox, oy: g.oy });
+          if (running && stripTick++ % 2 === 0) {                 // every other round: look for the page number in the top/bottom strips
+            try { (await readPageStrips(video, g.vis)).forEach(c2 => applyPageSeen(c2, false)); } catch (e) { /* strips are optional */ }
+          }
+          prevTiny = grab();
         }
       }
     } catch (e) { chip('OCR problem: ' + (e && e.message ? e.message : e), 4000); }
@@ -592,6 +913,10 @@
       const before = merger.doc.filter(e => e.page == null).length;
       const r = merger.push(lines, { allowPartial: true });
       merger.need = 3;
+      try {
+        const cands = await readPageStrips(oc, { x: 0, y: 0, w: oc.width, h: oc.height });
+        cands.filter(c2 => c2.conf >= 70).forEach(c2 => applyPageSeen(c2, true));   // one photo is one look
+      } catch (e) { /* strips are optional */ }
       const W = ov.width, H = ov.height, s = Math.min(W / oc.width, H / oc.height);
       handle(r, { kind: 'photo', k: 1, cx: 0, cy: 0, s, ox: (W - oc.width * s) / 2, oy: (H - oc.height * s) / 2 }, true);
       const added = merger.doc.filter(e => e.page == null).length - before;

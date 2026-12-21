@@ -14,3 +14,13 @@ Open `index.html` through a web server (camera access needs HTTPS or localhost),
 Tests of the merge and reflow logic: `node test/merge.test.js`.
 
 Third-party: Tesseract.js and tesseract-core (Apache-2.0), Tesseract language data (Apache-2.0), OpenDyslexic font (see its own license).
+
+## Round 2
+
+- **Page numbers**: the top and bottom strips of the camera view (dashed "page no." zones) are read separately, so a number in the corner or footer is found even when it is outside the text frame. A number is registered after two sightings and shown in the text as "end of page N" (footer) or "page N" (header). The status line shows the page in view, or "~N" when it is inferred.
+- **Book panel (⚑ Book)**: title, author, bookmark list, "continue where I stopped". Everything is stored in this browser automatically; **Save as EPUB** keeps text, page breaks (EPUB page-list), bookmarks and the reading position, and **Open saved book** restores them exactly. **Save as text** writes `[page N]` marks.
+- **Shake**: the "hold steady" gate is gone. Only a violent swing is skipped (never twice in a row); voting handles normal tremor.
+- **Translation**: Original / Translation switch (Claude when run as an artifact, otherwise the browser's built-in Translator if there is one). The original is always kept.
+- **Voice**: Claude's own voice is the default when available (4 voices); the device voice is the fallback.
+
+Tests: `node test/merge.test.js`, `node test/epub.test.js`.

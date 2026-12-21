@@ -67,6 +67,8 @@
     if (a.page != null || b.page != null) return { s: a.page === b.page ? 1 : 0, rel: 'eq' };
     const an = a.n, bn = b.n;
     let s = sim(an, bn), rel = 'eq';
+    const da = an.match(/\d+/g), db = bn.match(/\d+/g);
+    if (da && db && da.length === db.length && da.join(' ') !== db.join(' ')) return { s: Math.min(s, 0.6), rel };
     const sh = Math.min(an.length, bn.length), lo = Math.max(an.length, bn.length);
     if (s < 0.9 && sh >= 10 && sh >= 0.4 * lo && sh < 0.9 * lo) {
       const aShort = an.length <= bn.length;
@@ -101,6 +103,8 @@
       this.frame = 0;
       this.nextId = this.doc.reduce((m, e) => Math.max(m, e.id + 1), 1);
       this.hint = 0;                  // doc index of the last match, to narrow the search
+      this.pageVotes = new Map();     // page numbers seen in the top/bottom strips, waiting for confirmation
+      this.lastVisible = [];          // text entries seen in the latest frame, top to bottom
     }
 
     /** Count this reading of a candidate line and keep the most frequent wording (ties: higher confidence). */
@@ -115,12 +119,17 @@
 
     needFor(p) { return p.conf >= 88 ? Math.max(1, this.need - 1) : this.need; }
 
-    _findDoc(k) {
+    _findDoc(k, used) {
       const d = this.doc;
       if (!d.length) return null;
+      if (k.page != null) {          // a page number is known if it is anywhere in the book
+        for (let i = 0; i < d.length; i++) if (d[i].page === k.page) return { i, s: 1, rel: 'eq' };
+        return null;
+      }
       let best = null;
       const scan = (a, b) => {
         for (let i = a; i < b; i++) {
+          if (used && used.has(i)) continue;
           const m = score(k, d[i]);
           if (!best || m.s > best.s) best = { i, s: m.s, rel: m.rel };
         }
@@ -164,15 +173,26 @@
         });
       }
 
+      // a lone number inside the text frame is a page number only as its first or last line
+      for (let i = 0; i < keep.length; i++) {
+        if (keep[i].page == null) continue;
+        if (i === keep.length - 1) keep[i].edge = 'bottom';
+        else if (i === 0) keep[i].edge = 'top';
+        else keep[i].drop = true;
+      }
+      for (let i = keep.length - 1; i >= 0; i--) if (keep[i].drop) keep.splice(i, 1);
+
       const added = [], skipped = [], pages = [];
       let known = 0, dupes = 0;
       const ent = new Array(keep.length).fill(null);
       const cand = new Array(keep.length).fill(null);
+      const used = new Set();         // doc entries already claimed by a line of this frame: two lines of one frame are never the same line
 
       // pass 1: match against confirmed text, vote for candidates
       keep.forEach((k, i) => {
-        const m = this._findDoc(k);
+        const m = this._findDoc(k, used);
         if (m) {
+          used.add(m.i);
           const e = this.doc[m.i];
           if (!k.partial && m.rel === 'full') {
             e.text = k.text; e.n = k.n; e.conf = k.conf; e.wh = k.wh; e.ind = k.ind;
@@ -187,6 +207,7 @@
         if (k.partial && !allowPartial) { skipped.push({ box: k.l }); return; }
         let p = null, pm = null;
         for (const q of this.pending) {
+          if (q.last === this.frame) continue;      // already voted by another line of this frame
           const m2 = score(k, q);
           if (!pm || m2.s > pm.s) { pm = m2; p = q; }
         }
@@ -196,7 +217,7 @@
           if (!k.partial) this._variant(p, k, pm.rel === 'full' ? 2 : 1);
           p.l = k.l;
         } else {
-          p = { text: k.text, n: k.n, page: k.page, conf: k.conf, votes: 1, last: this.frame, l: k.l, wh: k.wh, ind: k.ind, vars: new Map() };
+          p = { text: k.text, n: k.n, page: k.page, edge: k.edge, conf: k.conf, votes: 1, last: this.frame, l: k.l, wh: k.wh, ind: k.ind, vars: new Map() };
           if (!k.partial) this._variant(p, k, 1);
           this.pending.push(p);
         }
@@ -214,7 +235,7 @@
         // duplicate guard: a slightly different reading of a line that sits right here already
         let dup = null;
         for (let j = Math.max(0, at - 6); j < Math.min(this.doc.length, at + 6) && !dup; j++) {
-          if (score(p, this.doc[j]).s >= 0.75) dup = this.doc[j];
+          if (!added.includes(this.doc[j]) && score(p, this.doc[j]).s >= 0.8) dup = this.doc[j];
         }
         const pi = this.pending.indexOf(p);
         if (pi < 0) { cand[i] = null; return; }     // already confirmed by an identical line in this frame
@@ -222,7 +243,7 @@
         cand[i] = null;
         if (dup) { dup.box = k.l; ent[i] = dup; dupes++; known++; return; }
         const e = {
-          id: this.nextId++, text: p.text, n: p.n, conf: p.conf, page: p.page,
+          id: this.nextId++, text: p.text, n: p.n, conf: p.conf, page: p.page, edge: p.edge,
           wh: p.wh, ind: p.ind, box: k.l,
         };
         this.doc.splice(at, 0, e);
@@ -244,7 +265,34 @@
           waiting.push({ box: keep[i].l, votes: cand[i].votes, need: this.needFor(cand[i]) });
         }
       });
+      this.lastVisible = visible.map(v => v.entry).filter(e => e.page == null);
       return { added, visible, waiting, skipped, pages, known, dupes, furthest, pending: this.pending.length };
+    }
+
+    /**
+     * A page number read from the top or bottom strip of the view (corners, headers, footers).
+     * It is confirmed after two sightings, then placed after the last line of the frame (bottom)
+     * or before the first (top), so the text carries its page numbers.
+     * status: known | added | waiting | noanchor | ignored
+     */
+    notePage(n, edge, conf) {
+      if (!(n > 0 && n < 10000)) return { status: 'ignored' };
+      const have = this.doc.find(e => e.page === n);
+      if (have) return { status: 'known', entry: have };
+      const key = n + ':' + edge;
+      const v = this.pageVotes.get(key) || { votes: 0, last: -1 };
+      if (v.last !== this.frame) v.votes++;
+      v.last = this.frame;
+      this.pageVotes.set(key, v);
+      for (const [k2, x] of this.pageVotes) if (this.frame - x.last > 14) this.pageVotes.delete(k2);
+      if (v.votes < 2 && conf < 88) return { status: 'waiting', votes: v.votes };
+      const idx = this.lastVisible.map(e => this.doc.indexOf(e)).filter(i => i >= 0);
+      if (!idx.length) return { status: 'noanchor' };
+      const at = edge === 'top' ? Math.min(...idx) : Math.max(...idx) + 1;
+      const e = { id: this.nextId++, text: String(n), n: 'page ' + n, conf, page: n, edge };
+      this.doc.splice(at, 0, e);
+      this.pageVotes.delete(key);
+      return { status: 'added', entry: e };
     }
   }
 
@@ -270,7 +318,7 @@
 
     let cur = null, prev = null;
     for (const e of doc) {
-      if (e.page != null) { out.push({ page: e.page, id: e.id }); cur = null; prev = null; continue; }
+      if (e.page != null) { out.push({ page: e.page, id: e.id, edge: e.edge || 'bottom' }); cur = null; prev = null; continue; }
       const text = e.text.trim();
       if (!text) continue;
       let brk = !cur;
@@ -293,7 +341,35 @@
       cur.segs.push({ id: e.id, text, glue });
       prev = e;
     }
+    // Page starts: a number at the bottom names the paragraphs since the previous marker,
+    // a number at the top names the paragraphs after it.
+    let lastM = -1;
+    for (let i = 0; i < out.length; i++) {
+      const b = out[i];
+      if (b.page == null) continue;
+      if (b.edge === 'top') {
+        const nx = out[i + 1];
+        if (nx && nx.segs && nx.startsPage == null) nx.startsPage = b.page;
+      } else {
+        const first = out.slice(lastM + 1, i).find(x => x.segs);
+        if (first && first.startsPage == null) first.startsPage = b.page;
+      }
+      lastM = i;
+    }
     return out;
+  }
+
+  /** Page of the text line at doc[i]: {page, how: 'end'|'start'|'after'|'before'} or null (after/before = inferred). */
+  function pageAt(doc, i) {
+    if (i == null || i < 0 || i >= doc.length) return null;
+    let F = null, B = null;
+    for (let j = i + 1; j < doc.length && !F; j++) if (doc[j].page != null) F = doc[j];
+    for (let j = i - 1; j >= 0 && !B; j--) if (doc[j].page != null) B = doc[j];
+    if (F && (F.edge || 'bottom') === 'bottom') return { page: F.page, how: 'end' };
+    if (B && B.edge === 'top') return { page: B.page, how: 'start' };
+    if (B && (B.edge || 'bottom') === 'bottom') return { page: B.page + 1, how: 'after' };
+    if (F && F.edge === 'top') return { page: F.page - 1, how: 'before' };
+    return null;
   }
 
   /** Plain text of one paragraph block. */
@@ -307,7 +383,7 @@
     return (h >>> 0).toString(36) + '.' + s.length.toString(36);
   }
 
-  const api = { clean, norm, lev, sim, pageNumber, score, Merger, reflow, paraText, hash };
+  const api = { clean, norm, lev, sim, pageNumber, score, Merger, reflow, pageAt, paraText, hash };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.RL = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

@@ -15,14 +15,14 @@
   }
   @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
   *{box-sizing:border-box}
-  html,body{height:100%;margin:0;background:var(--panel);color:var(--ink);font:15px/1.4 system-ui,-apple-system,'Segoe UI',sans-serif}
-  #app{height:100dvh;display:grid;grid-template-rows:38% minmax(0,1fr) auto auto}
+  html,body{height:100%;margin:0;overflow:hidden;background:var(--panel);color:var(--ink);font:15px/1.4 system-ui,-apple-system,'Segoe UI',sans-serif}
+  #app{height:100dvh;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:38% minmax(0,1fr) auto auto}
   #app.settings{grid-template-rows:0 minmax(0,1fr) auto auto}
-  #cam{grid-row:1}#rbox{grid-row:2}#sheet{grid-row:3}#bar{grid-row:4}
+  #cam{grid-row:1}#rbox{grid-row:2}#sheet,#bookSheet{grid-row:3}#bar{grid-row:4}
   @media (orientation:landscape) and (min-width:700px){
     #app,#app.settings{grid-template-columns:1fr 1fr;grid-template-rows:minmax(0,1fr) auto auto}
     #cam{grid-row:1;grid-column:1}#rbox{grid-row:1;grid-column:2}
-    #sheet{grid-row:2;grid-column:1 / -1;max-height:42dvh}#bar{grid-row:3;grid-column:1 / -1}
+    #sheet,#bookSheet{grid-row:2;grid-column:1 / -1;max-height:42dvh}#bar{grid-row:3;grid-column:1 / -1}
   }
 </style>
 <style>
@@ -67,9 +67,11 @@
   #fabs .btn{pointer-events:auto;border-radius:999px;box-shadow:0 2px 10px rgba(0,0,0,.18);padding:0 16px}
   #bar{display:flex;gap:8px;align-items:center;justify-content:space-between;padding:8px 10px calc(8px + env(safe-area-inset-bottom));
     background:var(--panel);border-top:1px solid var(--rule)}
-  #bar .grp{display:flex;gap:8px}
-  #sheet{overflow:auto;max-height:min(50dvh,430px);background:#fff;border-top:1px solid var(--rule);padding:0 16px 12px}
-  #sheet[hidden]{display:none}
+  #bar .grp{display:flex;gap:6px}
+  #bar .btn{padding:0 10px;white-space:nowrap}
+  #bar{gap:6px}
+  #sheet,#bookSheet{overflow:auto;max-height:min(50dvh,430px);background:#fff;border-top:1px solid var(--rule);padding:0 16px 12px}
+  #sheet[hidden],#bookSheet[hidden]{display:none}
   .shead{position:sticky;top:0;background:#fff;display:flex;align-items:center;justify-content:space-between;padding:10px 0 6px}
   .shead h2{margin:0;font-size:16px}
   .row{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:8px 0}
@@ -79,6 +81,23 @@
   .row input[type=range]{width:46%}
   .row input[type=checkbox]{width:22px;height:22px}
   .small{color:var(--quiet);font-size:13px;margin:10px 0 0}
+  .seg{display:inline-flex;border:1px solid var(--rule);border-radius:999px;overflow:hidden;background:#fff;box-shadow:0 2px 10px rgba(0,0,0,.18);pointer-events:auto}
+  .seg[hidden]{display:none}
+  .seg button{appearance:none;border:0;background:#fff;font:inherit;font-size:14px;min-height:40px;padding:0 14px;color:var(--ink);cursor:pointer}
+  .seg button.on{background:var(--accent);color:#fff}
+  .seg button:disabled{opacity:.6}
+  #reader p.tr{border-left:3px solid var(--accent);padding-left:10px;margin-left:-13px}
+  #reader p.untr{opacity:.62}
+  .fld{display:flex;flex-direction:column;gap:4px;margin:10px 0}
+  .fld input[type=text]{min-height:44px;border:1px solid var(--rule);border-radius:8px;padding:0 10px;font:inherit;background:#fff;color:var(--ink)}
+  .bmrow{display:flex;gap:8px;align-items:center;justify-content:space-between;border-bottom:1px solid var(--rule);padding:6px 0}
+  .bmrow .t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}
+  .bmrow .t b{color:var(--accent);font-weight:600;margin-right:6px}
+  .bmrow .btn{min-height:40px;padding:0 10px}
+  .btns{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+  .btns .btn{flex:1 1 40%}
+  #askReplace{background:#fff7d1;border:1px solid #e0a000;border-radius:10px;padding:10px;margin:10px 0}
+  #askReplace[hidden]{display:none}
   .key i{display:inline-block;width:12px;height:12px;border-radius:2px;vertical-align:-1px;margin-right:4px}
 </style>
 </head>
@@ -101,6 +120,7 @@
     <div id="meta" role="status"><span id="metaPage">No page number seen</span><span id="metaMsg"></span></div>
     <div id="text"><div id="reader"></div></div>
     <div id="fabs">
+      <div class="seg" id="trSeg" hidden role="group" aria-label="Original or translation"><button id="trO" class="on" type="button">Original</button><button id="trT" type="button">Translation</button></div>
       <button class="btn" id="latest" type="button" hidden>Scan position</button>
       <button class="btn primary" id="speak" type="button" aria-label="Read aloud">&#9654; Read aloud</button>
     </div>
@@ -119,6 +139,13 @@
     <div class="row"><span>Background</span>
       <select id="bg"><option value="#ffffff">White</option><option value="#faf3e0">Cream</option><option value="#e8f1fa">Pale blue</option></select></div>
     <div class="row"><span>Text follows the scan (otherwise it stays where you read)</span><input id="follow" type="checkbox"></div>
+    <div class="row" id="trRow"><span>Translate into</span>
+      <select id="trLang"><option value="eng">English</option><option value="ces">Čeština</option><option value="fra">Français</option></select></div>
+    <p class="small" id="trNote" style="margin-top:0"></p>
+    <div class="row" id="engRow" hidden><span>Read-aloud voice engine</span>
+      <select id="engine"><option value="claude">Claude voice</option><option value="device">This device</option></select></div>
+    <div class="row" id="cvRow" hidden><span>Claude voice</span>
+      <select id="cvoice"><option value="buttery">Buttery (warm)</option><option value="airy">Airy (light)</option><option value="glassy">Glassy (clear)</option><option value="rounded">Rounded (soft)</option></select></div>
     <div class="row"><span>Read-aloud speed</span><input id="rate" type="range" min="0.7" max="1.4" step="0.1"></div>
     <div class="row" id="tidyRow" hidden><span>Use AI-tidied paragraphs</span><input id="tidyOn" type="checkbox"></div>
     <div class="row" id="tidyBtnRow" hidden><button class="btn" id="tidyBtn" type="button">Tidy text with AI</button><span class="small" style="margin:0;max-width:20ch">Sends the text to Claude</span></div>
@@ -131,13 +158,27 @@
       <i style="background:#8a8a84"></i>cut off at the frame edge, ignored</p>
     <p class="small" id="info"></p>
   </div>
+  <div id="bookSheet" hidden role="dialog" aria-label="Book and bookmarks">
+    <div class="shead"><h2>Book &amp; bookmarks</h2><button class="btn primary" id="bookClose" type="button">Done</button></div>
+    <p class="small" style="margin-top:0">Your text, page numbers, bookmarks and reading position are stored <b>in this browser on this device</b>, automatically. They survive closing the app, but not clearing browser data. To keep or move the book, save it as an EPUB: bookmarks, pages and your position are inside it, and you can open it here again later.</p>
+    <label class="fld"><span>Book title</span><input type="text" id="bTitle" autocomplete="off" placeholder="e.g. Babička"></label>
+    <label class="fld"><span>Author (optional)</span><input type="text" id="bAuthor" autocomplete="off"></label>
+    <div class="btns"><button class="btn primary" id="saveEpub" type="button">Save as EPUB</button><button class="btn" id="saveTxt" type="button">Save as text</button>
+      <button class="btn" id="shareBook" type="button" hidden>Share&hellip;</button>
+      <label class="btn" id="openBookL">Open saved book<input id="openBook" type="file" accept=".epub,application/epub+zip"></label></div>
+    <div id="askReplace" hidden><div id="askMsg"></div>
+      <div class="btns" style="margin-bottom:0"><button class="btn primary" id="doReplace" type="button">Replace current book</button><button class="btn" id="noReplace" type="button">Cancel</button></div></div>
+    <div class="row"><strong>Bookmarks</strong><button class="btn" id="toStop" type="button">Continue where I stopped</button></div>
+    <div id="bmList"></div>
+    <p class="small" id="bookInfo"></p>
+  </div>
   <nav id="bar" aria-label="Controls">
     <div class="grp">
       <button class="btn" id="smaller" type="button" aria-label="Smaller text">A&minus;</button>
       <button class="btn" id="bigger" type="button" aria-label="Larger text">A+</button>
     </div>
     <div class="grp">
-      <button class="btn" id="toBm" type="button" aria-label="Go to bookmark">&#9873;</button>
+      <button class="btn" id="toBm" type="button" aria-label="Book and bookmarks">&#9873; Book</button>
       <button class="btn primary" id="toggle" type="button">Start</button>
       <label class="btn" id="photoBtn2" aria-label="Take or choose photo">Photo<input id="file2" type="file" accept="image/*" capture="environment"></label>
     </div>
@@ -147,6 +188,7 @@
 
 <script src="vendor/tesseract.min.js"></script>
 <script src="merge.js"></script>
+<script src="epub.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
