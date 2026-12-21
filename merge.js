@@ -1,6 +1,18 @@
-/* Reading Lens: frame merging and reflow. Pure functions, no DOM, testable in Node. */
+/* NK_Reading: frame merging and reflow. Pure functions, no DOM, testable in Node. */
 (function (root) {
   'use strict';
+
+  const LIG = { '\ufb01': 'fi', '\ufb02': 'fl', '\ufb00': 'ff', '\ufb03': 'ffi', '\ufb04': 'ffl', '\ufb05': 'st', '\ufb06': 'st' };
+
+  /** Tidy one OCR line: ligatures, soft hyphens, whitespace. */
+  function clean(s) {
+    return String(s)
+      .replace(/[\ufb00-\ufb06]/g, c => LIG[c])
+      .replace(/\u00ad$/, '-')
+      .replace(/\u00ad/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
 
   function norm(s) {
     return s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
@@ -31,10 +43,51 @@
     return 1 - lev(a, b) / m;
   }
 
+  // ---------- page numbers ----------
+  const PAGE_RE = [
+    /^[\s\-\u2013\u2014\u2212.\u00b7\u2022|\u2039\u00ab<(\[]*(\d{1,3})[\s\-\u2013\u2014\u2212.\u00b7\u2022|\u203a\u00bb>)\]]*$/,
+    /^(?:strana|str\.?|str\u00e1nka|page|pag\.?|pp?\.|s\.|seite)\s*(\d{1,4})(?:\s*(?:\/|z|of|sur|von)\s*\d{1,4})?\.?$/i,
+  ];
+  /** Page number if the whole line is just a page number, else null. */
+  function pageNumber(text) {
+    const s = String(text).trim();
+    if (!s || s.length > 16) return null;
+    for (const re of PAGE_RE) {
+      const m = re.exec(s);
+      if (m) { const n = Number(m[1]); if (n > 0) return n; }
+    }
+    return null;
+  }
+
+  /**
+   * Score how well line `a` (new) matches entry `b`.
+   * rel: 'eq' same line; 'frag' a is only a fragment of b; 'full' a is longer and b is the fragment.
+   */
+  function score(a, b) {
+    if (a.page != null || b.page != null) return { s: a.page === b.page ? 1 : 0, rel: 'eq' };
+    const an = a.n, bn = b.n;
+    let s = sim(an, bn), rel = 'eq';
+    const sh = Math.min(an.length, bn.length), lo = Math.max(an.length, bn.length);
+    if (s < 0.9 && sh >= 10 && sh >= 0.4 * lo && sh < 0.9 * lo) {
+      const aShort = an.length <= bn.length;
+      const short = aShort ? an : bn, long = aShort ? bn : an, k = short.length;
+      let f = 0;
+      if (long.includes(short)) f = 0.97;
+      else {
+        f = Math.max(
+          sim(short, long.slice(0, k)), sim(short, long.slice(long.length - k)),
+          sim(short, long.slice(0, k + 2)), sim(short, long.slice(long.length - k - 2)));
+      }
+      if (f >= 0.9 && f > s) { s = f * 0.99; rel = aShort ? 'frag' : 'full'; }
+    }
+    return { s, rel };
+  }
+
   /**
    * Merger keeps the confirmed text of a book (doc) and a pool of candidate
    * lines (pending). A candidate becomes confirmed after it has been seen in
-   * `need` frames. Each frame is a list of lines top to bottom.
+   * `need` frames. Lines cut off at the edge of the scan frame (partial) are only
+   * used to recognise text that is already known, never to add new text.
    */
   class Merger {
     constructor(opts) {
@@ -50,59 +103,101 @@
       this.hint = 0;                  // doc index of the last match, to narrow the search
     }
 
-    _findDoc(n) {
-      const d = this.doc;
-      if (!d.length) return -1;
-      const lo = Math.max(0, this.hint - 40), hi = Math.min(d.length, this.hint + 80);
-      let best = -1, bs = 0;
-      const scan = (a, b) => {
-        for (let i = a; i < b; i++) {
-          const s = sim(n, d[i].n);
-          if (s > bs) { bs = s; best = i; }
-        }
-      };
-      scan(lo, hi);
-      if (bs < this.thresh && d.length <= 600) { scan(0, lo); scan(hi, d.length); }
-      return bs >= this.thresh ? best : -1;
+    /** Count this reading of a candidate line and keep the most frequent wording (ties: higher confidence). */
+    _variant(p, k, w) {
+      const v = p.vars.get(k.text) || { c: 0, conf: 0, n: k.n, wh: k.wh, ind: k.ind };
+      v.c += w; v.conf = Math.max(v.conf, k.conf); v.wh = k.wh; v.ind = k.ind;
+      p.vars.set(k.text, v);
+      let bt = null, bv = null;
+      for (const [t, x] of p.vars) if (!bv || x.c > bv.c || (x.c === bv.c && x.conf > bv.conf)) { bt = t; bv = x; }
+      p.text = bt; p.n = bv.n; p.conf = bv.conf; p.wh = bv.wh; p.ind = bv.ind;
     }
 
-    /** lines: [{text, conf, x0, y0, x1, y1}] -> {added, visible, furthest} */
-    push(lines) {
+    needFor(p) { return p.conf >= 88 ? Math.max(1, this.need - 1) : this.need; }
+
+    _findDoc(k) {
+      const d = this.doc;
+      if (!d.length) return null;
+      let best = null;
+      const scan = (a, b) => {
+        for (let i = a; i < b; i++) {
+          const m = score(k, d[i]);
+          if (!best || m.s > best.s) best = { i, s: m.s, rel: m.rel };
+        }
+      };
+      const lo = Math.max(0, this.hint - 40), hi = Math.min(d.length, this.hint + 80);
+      scan(lo, hi);
+      if ((!best || best.s < this.thresh) && d.length <= 600) { scan(0, lo); scan(hi, d.length); }
+      return best && best.s >= this.thresh ? best : null;
+    }
+
+    /**
+     * lines: [{text, conf, x0, y0, x1, y1, partial}] top to bottom.
+     * Returns {added, visible, waiting, skipped, pages, known, dupes, furthest, pending}.
+     */
+    push(lines, opts) {
+      opts = opts || {};
+      const allowPartial = !!opts.allowPartial;
       this.frame++;
-      const ent = [];                 // doc entry (or null) for each input line
+
+      // scale-free layout hints, measured inside this frame only
+      const geo = lines.filter(l => l.y1 > l.y0 && l.x1 > l.x0);
+      const hs = geo.map(l => l.y1 - l.y0).sort((a, b) => a - b);
+      const fh = hs.length ? Math.max(8, hs[hs.length >> 1]) : 20;
+      const xs = geo.map(l => l.x0).sort((a, b) => a - b);
+      const ref = xs.length >= 4 ? xs[Math.floor(xs.length * 0.3)] : null;
+      const rich = geo.length >= 4;
+
       const keep = [];
       for (const l of lines) {
-        const n = norm(l.text || '');
-        if (n.length < 4 || (l.conf != null && l.conf < this.minConf)) continue;
-        keep.push({ l, n });
+        const text = clean(l.text || '');
+        if (!text) continue;
+        const pg = pageNumber(text);
+        const n = pg != null ? 'page ' + pg : norm(text);
+        if (pg == null && n.length < 4) continue;
+        if (l.conf != null && l.conf < (pg != null ? 40 : this.minConf)) continue;
+        const partial = !!l.partial;
+        keep.push({
+          l, text, n, page: pg, partial, conf: l.conf == null ? 0 : l.conf,
+          wh: partial ? null : (l.x1 - l.x0) / fh,
+          ind: partial || ref == null ? null : (l.x0 - ref) / fh,
+        });
       }
-      const added = [];
+
+      const added = [], skipped = [], pages = [];
+      let known = 0, dupes = 0;
+      const ent = new Array(keep.length).fill(null);
+      const cand = new Array(keep.length).fill(null);
 
       // pass 1: match against confirmed text, vote for candidates
-      const cand = [];
       keep.forEach((k, i) => {
-        const di = this._findDoc(k.n);
-        if (di >= 0) {
-          const e = this.doc[di];
-          if (k.l.conf > (e.conf || 0) + 8) { e.text = k.l.text; e.n = k.n; e.conf = k.l.conf; }
-          e.box = k.l;
-          this.hint = di;
-          ent[i] = e;
+        const m = this._findDoc(k);
+        if (m) {
+          const e = this.doc[m.i];
+          if (!k.partial && m.rel === 'full') {
+            e.text = k.text; e.n = k.n; e.conf = k.conf; e.wh = k.wh; e.ind = k.ind;
+          } else if (!k.partial && m.rel === 'eq' && k.conf > (e.conf || 0) + 8) {
+            e.text = k.text; e.n = k.n; e.conf = k.conf;
+          }
+          if (rich && !k.partial && k.ind != null && e.page == null) { e.wh = k.wh; e.ind = k.ind; }
+          e.box = k.l; this.hint = m.i; ent[i] = e; known++;
+          if (e.page != null) pages.push(e.page);
           return;
         }
-        ent[i] = null;
-        let p = null, ps = 0;
+        if (k.partial && !allowPartial) { skipped.push({ box: k.l }); return; }
+        let p = null, pm = null;
         for (const q of this.pending) {
-          const s = sim(k.n, q.n);
-          if (s > ps) { ps = s; p = q; }
+          const m2 = score(k, q);
+          if (!pm || m2.s > pm.s) { pm = m2; p = q; }
         }
-        if (p && ps >= this.thresh) {
+        if (p && pm.s >= this.thresh) {
           if (p.last !== this.frame) p.votes++;
           p.last = this.frame;
-          if (k.l.conf >= p.conf) { p.text = k.l.text; p.n = k.n; p.conf = k.l.conf; }
+          if (!k.partial) this._variant(p, k, pm.rel === 'full' ? 2 : 1);
           p.l = k.l;
         } else {
-          p = { text: k.l.text, n: k.n, conf: k.l.conf || 0, votes: 1, last: this.frame, l: k.l };
+          p = { text: k.text, n: k.n, page: k.page, conf: k.conf, votes: 1, last: this.frame, l: k.l, wh: k.wh, ind: k.ind, vars: new Map() };
+          if (!k.partial) this._variant(p, k, 1);
           this.pending.push(p);
         }
         cand[i] = p;
@@ -111,65 +206,108 @@
       // pass 2: confirm candidates that have enough votes, in reading order
       keep.forEach((k, i) => {
         const p = cand[i];
-        if (!p || p.votes < this.need) return;
-        const e = {
-          id: this.nextId++, text: p.text, n: p.n, conf: p.conf,
-          x0: k.l.x0, h: Math.max(1, k.l.y1 - k.l.y0), box: k.l,
-        };
+        if (!p || p.votes < this.needFor(p)) return;
         let at = -1;
         for (let j = i - 1; j >= 0 && at < 0; j--) if (ent[j]) at = this.doc.indexOf(ent[j]) + 1;
         for (let j = i + 1; j < keep.length && at < 0; j++) if (ent[j]) at = this.doc.indexOf(ent[j]);
         if (at < 0) at = this.doc.length;
+        // duplicate guard: a slightly different reading of a line that sits right here already
+        let dup = null;
+        for (let j = Math.max(0, at - 6); j < Math.min(this.doc.length, at + 6) && !dup; j++) {
+          if (score(p, this.doc[j]).s >= 0.75) dup = this.doc[j];
+        }
+        const pi = this.pending.indexOf(p);
+        if (pi < 0) { cand[i] = null; return; }     // already confirmed by an identical line in this frame
+        this.pending.splice(pi, 1);
+        cand[i] = null;
+        if (dup) { dup.box = k.l; ent[i] = dup; dupes++; known++; return; }
+        const e = {
+          id: this.nextId++, text: p.text, n: p.n, conf: p.conf, page: p.page,
+          wh: p.wh, ind: p.ind, box: k.l,
+        };
         this.doc.splice(at, 0, e);
-        this.pending.splice(this.pending.indexOf(p), 1);
         ent[i] = e; added.push(e);
+        if (e.page != null) pages.push(e.page);
         this.hint = at;
       });
 
       this.pending = this.pending.filter(q => this.frame - q.last <= this.ttl);
 
       let furthest = -1;
-      const visible = [];
+      const visible = [], waiting = [];
       ent.forEach((e, i) => {
-        if (!e) return;
-        visible.push({ entry: e, box: keep[i].l });
-        const di = this.doc.indexOf(e);
-        if (di > furthest) furthest = di;
+        if (e) {
+          visible.push({ entry: e, box: keep[i].l, isNew: added.includes(e) });
+          const di = this.doc.indexOf(e);
+          if (di > furthest) furthest = di;
+        } else if (cand[i]) {
+          waiting.push({ box: keep[i].l, votes: cand[i].votes, need: this.needFor(cand[i]) });
+        }
       });
-      return { added, visible, furthest, pending: this.pending.length };
+      return { added, visible, waiting, skipped, pages, known, dupes, furthest, pending: this.pending.length };
     }
   }
 
-  /** Turn confirmed lines into paragraphs of segments [{id, text}], dehyphenating. */
+  const pct = (arr, p) => {
+    if (!arr.length) return null;
+    const s = arr.slice().sort((a, b) => a - b);
+    return s[Math.min(s.length - 1, Math.floor(s.length * p))];
+  };
+
+  /**
+   * Turn confirmed lines into blocks. A block is either a paragraph
+   * {segs:[{id, text, glue}]} or a page marker {page, id}. Lines are joined into
+   * paragraphs, hyphenated words are repaired, and breaks come from line length,
+   * indent and sentence endings measured scale-free (in line heights).
+   */
   function reflow(doc) {
-    const paras = [];
-    if (!doc.length) return paras;
-    const med = a => { const s = a.slice().sort((x, y) => x - y); return s[s.length >> 1]; };
-    const x0 = med(doc.map(e => e.x0 || 0)), h = med(doc.map(e => e.h || 20));
-    const maxLen = Math.max(...doc.map(e => e.text.length));
-    let cur = null;
-    doc.forEach((e, i) => {
-      const prev = doc[i - 1];
-      let brk = i === 0;
-      if (prev && !brk) {
-        const ended = /[.!?:;»"”)\]]\s*$/.test(prev.text);
-        const indent = (e.x0 || 0) - x0 > 0.9 * h;
-        const shortPrev = prev.text.length < 0.6 * maxLen;
-        brk = (indent && ended) || (shortPrev && ended);
+    const out = [];
+    const textE = doc.filter(e => e.page == null);
+    const whs = textE.map(e => e.wh).filter(v => v != null && isFinite(v));
+    const W = whs.length >= 5 ? pct(whs, 0.8) : null;
+    const L = pct(textE.map(e => e.text.length), 0.8) || 60;
+    const shortBy = (e, f) => (W && e.wh != null ? e.wh < f * W : e.text.length < f * L);
+
+    let cur = null, prev = null;
+    for (const e of doc) {
+      if (e.page != null) { out.push({ page: e.page, id: e.id }); cur = null; prev = null; continue; }
+      const text = e.text.trim();
+      if (!text) continue;
+      let brk = !cur;
+      if (!brk) {
+        const ended = /[.!?\u2026:;\u00bb"\u201d')\]]\s*$/.test(prev.text);
+        const indent = e.ind != null && e.ind > 0.9;
+        const dialogue = /^[\u2013\u2014-]\s?\p{L}/u.test(text);
+        const startsUp = /^[\p{Lu}\p{N}\u201e"\u201c\u00ab\u2013\u2014-]/u.test(text);
+        brk = (ended && (indent || shortBy(prev, 0.72) || dialogue)) ||
+          (shortBy(prev, 0.45) && startsUp && !/[,;]\s*$/.test(prev.text) && !/\p{L}[-\u2010\u2011]$/u.test(prev.text));
+        if (brk && /^\p{Ll}/u.test(text)) brk = false;      // a lowercase start continues the sentence
       }
-      if (brk) { cur = []; paras.push(cur); }
-      let text = e.text.trim();
-      const last = cur[cur.length - 1];
-      if (last && /\p{L}-$/u.test(last.text) && /^\p{Ll}/u.test(text)) {
-        last.text = last.text.slice(0, -1);   // join the hyphenated word
+      if (brk) { cur = { segs: [] }; out.push(cur); }
+      const last = cur.segs[cur.segs.length - 1];
+      let glue = false;
+      if (!brk && last && /\p{L}[-\u2010\u2011]$/u.test(last.text) && /^\p{Ll}/u.test(text)) {
+        last.text = last.text.slice(0, -1);       // join the hyphenated word
         last.glue = true;
       }
-      cur.push({ id: e.id, text, glue: false });
-    });
-    return paras;
+      cur.segs.push({ id: e.id, text, glue });
+      prev = e;
+    }
+    return out;
   }
 
-  const api = { norm, lev, sim, Merger, reflow };
+  /** Plain text of one paragraph block. */
+  function paraText(p) {
+    return p.segs.map(s => s.text + (s.glue ? '' : ' ')).join('').replace(/\s+/g, ' ').trim();
+  }
+
+  function hash(s) {
+    let h = 5381;
+    for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+    return (h >>> 0).toString(36) + '.' + s.length.toString(36);
+  }
+
+  const api = { clean, norm, lev, sim, pageNumber, score, Merger, reflow, paraText, hash };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.RL = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
