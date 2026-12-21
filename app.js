@@ -416,11 +416,53 @@
 
   // ---------- AI tidy (only when running as a Claude artifact) ----------
   let sampleFn = null;
-  useCap('sample').then(s => { sampleFn = s; updateTidyUI(); updateTrUI(); });
+  let capSample = null;
+  // On the plain web address there is no built-in Claude, so the person can paste their own API key (kept only in this browser).
+  const apiShim = {
+    async json(prompt) {
+      const key = store.get('rl.key', ''), model = store.get('rl.model', 'claude-haiku-5-5');
+      let res;
+      try {
+        res = await fetch('https://api.anthropic.com/v1/messages', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
+          body: JSON.stringify({ model, max_tokens: 8000, messages: [{ role: 'user', content: prompt }] }),
+        });
+      } catch (e) { const er = new Error('Could not reach Claude (offline?)'); er.code = 'network'; throw er; }
+      if (!res.ok) {
+        let msg = ''; try { msg = (await res.json()).error.message; } catch (e) { /* ignore */ }
+        const er = new Error(msg || 'Claude answered ' + res.status);
+        er.code = res.status === 401 || res.status === 403 ? 'not_granted' : res.status === 429 ? 'rate_limited' : 'http_' + res.status;
+        if (er.code === 'not_granted') er.message = 'The API key was refused. ' + msg;
+        throw er;
+      }
+      const j = await res.json();
+      const t = (j.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
+      const a = t.indexOf('['), z = t.lastIndexOf(']');
+      if (a < 0 || z < a) throw new Error('Claude did not return a list');
+      return JSON.parse(t.slice(a, z + 1));
+    },
+  };
+  function refreshSample() {
+    sampleFn = capSample || (store.get('rl.key', '') ? apiShim : null);
+    $('keyRow').hidden = $('modelRow').hidden = $('keyNote').hidden = !!capSample;
+    $('apiKey').value = store.get('rl.key', '') ? '\u2022'.repeat(12) : '';
+    $('apiModel').value = store.get('rl.model', 'claude-haiku-5-5');
+    updateTidyUI(); updateTrUI();
+  }
+  useCap('sample').then(s => { capSample = s; refreshSample(); });
+  $('apiKey').onchange = e => {
+    const v = e.target.value.trim();
+    if (!v) { store.set('rl.key', ''); }
+    else if (!/^\u2022+$/.test(v)) { if (/^sk-ant-/.test(v)) store.set('rl.key', v); else { $('info').textContent = 'That does not look like an Anthropic API key (it starts with sk-ant-).'; } }
+    refreshSample();
+  };
+  $('apiModel').onchange = e => store.set('rl.model', e.target.value);
+  $('keyClear').onclick = () => { store.set('rl.key', ''); refreshSample(); $('info').textContent = 'API key removed from this browser.'; };
   function updateTidyUI() {
     $('tidyBtn').disabled = !sampleFn; $('autoTidy').disabled = !sampleFn;
-    $('tidyNote').textContent = sampleFn ? 'Claude tidies finished paragraphs by itself while you scan (never the last, still-growing one), and again whenever a scan corrects them.'
-      : 'AI tidy needs Claude, so it works only when this page is opened as the Claude artifact, not on the plain web address.';
+    $('tidyNote').textContent = sampleFn ? (capSample ? '' : 'Using your API key: the text is sent to api.anthropic.com. ') + 'Claude tidies finished paragraphs by itself while you scan (never the last, still-growing one), and again whenever a scan corrects them.'
+      : 'AI tidy and translation need Claude: open this as the Claude artifact, or paste your own API key below.';
   }
   let tidyBusy = false, tidyBackoff = 0;
   /** Tidy untidied paragraphs with Claude. `auto` = background run: skips the last paragraph while scanning, stays quiet. */
@@ -492,8 +534,8 @@
     const miss = trMode === 'tr' && !same ? missingTr().length : 0;
     $('trT').textContent = trBusy ? 'Translating\u2026' : 'Translation' + (miss ? ' \u00b7 ' + miss + ' new' : '');
     $('trNote').textContent = same ? 'Pick a language different from the book\u2019s to translate it.'
-      : !can ? 'Translation needs Claude (when this runs as an artifact) or a browser with a built-in translator. Neither is available here.'
-      : (sampleFn ? 'Translated by Claude (the text is sent to Claude). ' : 'Translated by your browser, on the device. ') + 'The original is always kept; switch with Original / Translation above the text.';
+      : !can ? 'Translation needs Claude: open this as the Claude artifact, or paste your own API key in settings. (A browser with a built-in translator also works.)'
+      : (sampleFn ? 'Translated by Claude (the text is sent to Claude' + (capSample ? '' : ' through your API key') + '). ' : 'Translated by your browser, on the device. ') + 'The original is always kept; switch with Original / Translation above the text.';
   }
   async function translateMissing() {
     const todo = missingTr(); if (!todo.length) return 0;

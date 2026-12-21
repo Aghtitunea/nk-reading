@@ -31,3 +31,4 @@ Tests: `node test/merge.test.js`, `node test/epub.test.js`.
 - AI tidy is always visible in settings and runs automatically once the text has been quiet for 5 s (never on the last, still-growing paragraph). It needs Claude, so only in the artifact.
 - Pages stay in numeric order: scanning page 26 after page 27 moves page 26's text in front of page 27 as soon as its number is registered.
 - Page numbers: besides the strip text pass, a digits-only pass reads the six edge cells (top/bottom, left/middle/right) enlarged and contrast-stretched, which finds small, faint, blurry corner numbers.
+- Plain web address (GitHub Pages): Claude is not built in there, so settings has a field for your own Anthropic API key (stored only in this browser, sent only to api.anthropic.com) which powers AI tidy and translation. Claude's own read-aloud voices exist only in the artifact.

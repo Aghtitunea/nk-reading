@@ -151,6 +151,9 @@
     <div class="row"><span>Tidy automatically while scanning</span><input id="autoTidy" type="checkbox"></div>
     <div class="row" id="tidyBtnRow"><button class="btn" id="tidyBtn" type="button">Tidy text with AI now</button><span class="small" style="margin:0;max-width:20ch">Sends the text to Claude</span></div>
     <p class="small" id="tidyNote" style="margin-top:0"></p>
+    <div class="row" id="keyRow" hidden><span>Claude API key</span><input id="apiKey" type="password" autocomplete="off" placeholder="sk-ant-&hellip;" style="width:48%;min-height:40px;border:1px solid var(--rule);border-radius:8px;padding:0 8px;font:inherit"></div>
+    <div class="row" id="modelRow" hidden><span>Model</span><select id="apiModel"><option value="claude-haiku-5-5">Haiku 5.5 (fast, cheap)</option><option value="claude-sonnet-5-5">Sonnet 5.5 (better)</option></select></div>
+    <p class="small" id="keyNote" hidden style="margin-top:0">On this plain web address Claude is not built in, so AI tidy and translation need your own Anthropic API key. It is stored only in this browser, is never part of the app's files, and is sent only to api.anthropic.com. Use a key with a spend limit, and remove it here if you lend the phone. <button class="btn" id="keyClear" type="button" style="min-height:34px;padding:0 10px">Remove key</button></p>
     <div class="row"><button class="btn" id="copy" type="button">Copy all text</button>
       <button class="btn" id="clear" type="button">Clear saved book</button></div>
     <p class="small key">Boxes in the camera:
