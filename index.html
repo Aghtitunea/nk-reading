@@ -147,8 +147,10 @@
     <div class="row" id="cvRow" hidden><span>Claude voice</span>
       <select id="cvoice"><option value="buttery">Buttery (warm)</option><option value="airy">Airy (light)</option><option value="glassy">Glassy (clear)</option><option value="rounded">Rounded (soft)</option></select></div>
     <div class="row"><span>Read-aloud speed</span><input id="rate" type="range" min="0.7" max="1.4" step="0.1"></div>
-    <div class="row" id="tidyRow" hidden><span>Use AI-tidied paragraphs</span><input id="tidyOn" type="checkbox"></div>
-    <div class="row" id="tidyBtnRow" hidden><button class="btn" id="tidyBtn" type="button">Tidy text with AI</button><span class="small" style="margin:0;max-width:20ch">Sends the text to Claude</span></div>
+    <div class="row" id="tidyRow"><span>Use AI-tidied paragraphs</span><input id="tidyOn" type="checkbox"></div>
+    <div class="row"><span>Tidy automatically while scanning</span><input id="autoTidy" type="checkbox"></div>
+    <div class="row" id="tidyBtnRow"><button class="btn" id="tidyBtn" type="button">Tidy text with AI now</button><span class="small" style="margin:0;max-width:20ch">Sends the text to Claude</span></div>
+    <p class="small" id="tidyNote" style="margin-top:0"></p>
     <div class="row"><button class="btn" id="copy" type="button">Copy all text</button>
       <button class="btn" id="clear" type="button">Clear saved book</button></div>
     <p class="small key">Boxes in the camera:

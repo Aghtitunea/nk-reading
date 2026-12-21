@@ -19,7 +19,7 @@
   };
 
   // ---------- settings ----------
-  const S = Object.assign({ size: 22, lh: 1.6, spacing: 'wide', bg: '#ffffff', font: 'dys', lang: 'ces', follow: false, rate: 1, tidy: true, trLang: 'eng', cvoice: 'buttery', engine: 'claude' },
+  const S = Object.assign({ size: 22, lh: 1.6, spacing: 'wide', bg: '#ffffff', font: 'dys', lang: 'ces', follow: false, rate: 1, tidy: true, autoTidy: true, trLang: 'eng', cvoice: 'buttery', engine: 'claude' },
     store.get('rl.settings', {}));
   const SPACING = { normal: ['0em', '0em'], wide: ['.06em', '.12em'], xwide: ['.12em', '.22em'] };
   const FONTS = {
@@ -38,7 +38,7 @@
     $('lang').value = S.lang; $('font').value = S.font; $('spacing').value = S.spacing;
     $('lh').value = S.lh; $('bg').value = S.bg; $('size').value = S.size;
     $('trLang').value = S.trLang; $('cvoice').value = S.cvoice; $('engine').value = S.engine;
-    $('follow').checked = !!S.follow; $('rate').value = S.rate; $('tidyOn').checked = !!S.tidy;
+    $('follow').checked = !!S.follow; $('autoTidy').checked = S.autoTidy !== false; $('rate').value = S.rate; $('tidyOn').checked = !!S.tidy;
     store.set('rl.settings', S);
   }
 
@@ -52,6 +52,7 @@
   const meta = Object.assign({ title: '', author: '', uid: '' }, store.get('rl.meta', {}));
   if (!meta.uid) meta.uid = uuid();
   const saveMeta = () => store.set('rl.meta', meta);
+  let seenChanged = 0;
   let curId = null, curSet = new Set();
   let running = false, lastBright = 0;
   const tidyMap = store.get('rl.tidy', {});
@@ -415,20 +416,29 @@
 
   // ---------- AI tidy (only when running as a Claude artifact) ----------
   let sampleFn = null;
-  useCap('sample').then(s => { sampleFn = s; $('tidyRow').hidden = !s; $('tidyBtnRow').hidden = !s; updateTrUI(); });
-  $('tidyBtn').onclick = async () => {
-    if (!sampleFn) return;
+  useCap('sample').then(s => { sampleFn = s; updateTidyUI(); updateTrUI(); });
+  function updateTidyUI() {
+    $('tidyBtn').disabled = !sampleFn; $('autoTidy').disabled = !sampleFn;
+    $('tidyNote').textContent = sampleFn ? 'Claude tidies finished paragraphs by itself while you scan (never the last, still-growing one), and again whenever a scan corrects them.'
+      : 'AI tidy needs Claude, so it works only when this page is opened as the Claude artifact, not on the plain web address.';
+  }
+  let tidyBusy = false, tidyBackoff = 0;
+  /** Tidy untidied paragraphs with Claude. `auto` = background run: skips the last paragraph while scanning, stays quiet. */
+  async function tidyRun(auto) {
+    if (!sampleFn || tidyBusy || Date.now() < tidyBackoff) return 0;
+    let blocks = RL.reflow(merger.doc).filter(b => b.segs).map(RL.paraText);
+    if (auto && running) blocks = blocks.slice(0, -1);           // the last paragraph is probably still being read
     const paras = RL.reflow(merger.doc).filter(b => b.segs).map(RL.paraText);
-    const todo = [...new Set(paras.filter(t => t.length > 20 && !tidyMap[RL.hash(t)]))];
-    if (!todo.length) { $('info').textContent = 'Everything is already tidied.'; return; }
-    const btn = $('tidyBtn'); btn.disabled = true;
+    const todo = [...new Set(blocks.filter(t => t.length > 20 && !tidyMap[RL.hash(t)]))];
+    if (!todo.length) { if (!auto) $('info').textContent = 'Everything is already tidied.'; return 0; }
+    tidyBusy = true; $('tidyBtn').disabled = true;
     let done = 0;
     try {
       const batches = []; let cur = [], len = 0;
       for (const t of todo) { if (len + t.length > 4500 && cur.length) { batches.push(cur); cur = []; len = 0; } cur.push(t); len += t.length; }
       if (cur.length) batches.push(cur);
       for (let b = 0; b < batches.length; b++) {
-        $('info').textContent = 'Tidying ' + (b + 1) + ' of ' + batches.length + '\u2026';
+        if (!auto) $('info').textContent = 'Tidying ' + (b + 1) + ' of ' + batches.length + '\u2026';
         const batch = batches[b];
         const prompt = 'You clean up OCR text from a phone-camera scan of a printed book. The book language is ' + LANGS[S.lang].name + '.\n' +
           'The JSON array below holds ' + batch.length + ' paragraphs. For each one: rejoin words that were split by line wrapping, fix obvious OCR character errors ' +
@@ -445,14 +455,28 @@
       const live = new Set(paras.map(RL.hash));
       Object.keys(tidyMap).forEach(k => { if (!live.has(k)) delete tidyMap[k]; });
       store.set('rl.tidy', tidyMap);
-      S.tidy = true; applySettings(); renderReader();
-      $('info').textContent = 'Tidied ' + done + ' paragraph' + (done === 1 ? '' : 's') + '. New text you scan later stays as read until you tidy again.';
+      if (!auto) S.tidy = true;
+      applySettings(); renderReader();
+      if (!auto) $('info').textContent = 'Tidied ' + done + ' paragraph' + (done === 1 ? '' : 's') + '.';
+      else if (done) note('Tidied ' + done + ' paragraph' + (done === 1 ? '' : 's') + ' with Claude');
     } catch (e) {
-      $('info').textContent = e && e.code === 'not_granted' ? 'AI tidy is not allowed here.'
+      if (e && e.code === 'rate_limited') tidyBackoff = Date.now() + 60000;
+      else if (auto) tidyBackoff = Date.now() + 20000;
+      if (!auto) $('info').textContent = e && e.code === 'not_granted' ? 'AI tidy is not allowed here.'
         : e && e.code === 'rate_limited' ? 'Too many requests, try again in a minute.'
         : 'Could not tidy: ' + (e && e.message ? e.message : e);
-    } finally { btn.disabled = false; }
-  };
+    } finally { tidyBusy = false; $('tidyBtn').disabled = !sampleFn; }
+    return done;
+  }
+  $('tidyBtn').onclick = () => tidyRun(false);
+  $('autoTidy').onchange = e => { S.autoTidy = e.target.checked; applySettings(); };
+  // background: when the text has been quiet for a few seconds, tidy what is finished
+  let quietSig = '', quietSince = Date.now();
+  setInterval(() => {
+    const sig = merger.doc.length + ':' + merger.changed + ':' + trMode;
+    if (sig !== quietSig) { quietSig = sig; quietSince = Date.now(); return; }
+    if (S.autoTidy && sampleFn && !tidyBusy && Date.now() - quietSince > 5000 && !document.hidden) tidyRun(true);
+  }, 2000);
 
   // ---------- translation (Claude when available, else the browser's own translator) ----------
   const nativeTr = typeof self.Translator === 'function';
@@ -786,8 +810,10 @@
     if (r.dupes) note('Skipped ' + r.dupes + ' duplicate' + (r.dupes > 1 ? 's' : ''));
     const newLines = r.added.filter(e => e.page == null).length;
     if (newLines) { newSince += newLines; note('Added ' + newLines + ' new line' + (newLines > 1 ? 's' : '')); }
-    if (r.added.length) renderReader(); else { markLines(); updateLatest(); updateMeta(); }
-    if (r.added.length || r.visible.length) persist();
+    const corrected = merger.changed !== seenChanged; seenChanged = merger.changed;
+    if (r.reordered) note('Line order corrected from the latest scan');
+    if (r.added.length || corrected) renderReader(); else { markLines(); updateLatest(); updateMeta(); }
+    if (r.added.length || r.visible.length || corrected) persist();
 
     if (S.follow && running && curId != null && Date.now() - lastUserTouch > 8000) {
       const el = spans.get(curId);
@@ -929,7 +955,7 @@
   $('file').onchange = onPhoto; $('file2').onchange = onPhoto;
 
   // ---------- boot ----------
-  applySettings();
+  applySettings(); updateTidyUI();
   sizeOverlay();
   renderReader();
   if (pos != null) { const el = spans.get(pos); if (el) textPane.scrollTop += el.getBoundingClientRect().top - (textPane.getBoundingClientRect().top + 4); }

@@ -24,3 +24,8 @@ Third-party: Tesseract.js and tesseract-core (Apache-2.0), Tesseract language da
 - **Voice**: Claude's own voice is the default when available (4 voices); the device voice is the fallback.
 
 Tests: `node test/merge.test.js`, `node test/epub.test.js`.
+
+## Round 3
+
+- Every scan now corrects the book: when a later look shows lines in a different order, the order is fixed after a second agreeing look; each line keeps all its readings and shows the one with the most confidence, so later good scans override the first one.
+- AI tidy is always visible in settings and runs automatically once the text has been quiet for 5 s (never on the last, still-growing paragraph). It needs Claude, so only in the artifact.

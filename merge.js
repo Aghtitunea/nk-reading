@@ -105,6 +105,42 @@
       this.hint = 0;                  // doc index of the last match, to narrow the search
       this.pageVotes = new Map();     // page numbers seen in the top/bottom strips, waiting for confirmation
       this.lastVisible = [];          // text entries seen in the latest frame, top to bottom
+      this.orderVotes = new Map();    // proposed re-orderings, confirmed by a second look
+      this.changed = 0;               // bumped whenever stored text or order changes (the app uses it to know when things have settled)
+    }
+
+    /** Remember every wording of a line with its confidence; the wording with the most total confidence wins, so later better scans correct earlier ones. */
+    _reading(e, k) {
+      const v = e.vars || (e.vars = new Map([[e.text, { s: e.conf || 60 }]]));
+      const r = v.get(k.text) || { s: 0 };
+      r.s += k.conf; v.set(k.text, r);
+      if (v.size > 8) { let lo = null; for (const [t, x] of v) if (t !== e.text && (!lo || x.s < v.get(lo).s)) lo = t; if (lo) v.delete(lo); }
+      let bt = e.text, bs = v.get(e.text) ? v.get(e.text).s : -1;
+      for (const [t, x] of v) if (x.s > bs) { bs = x.s; bt = t; }
+      if (bt !== e.text) { e.text = bt; e.n = norm(bt); e.conf = Math.max(e.conf || 0, k.conf); this.changed++; }
+    }
+
+    /**
+     * If the lines of this frame, read top to bottom, sit in a different order in the book, the frame wins once a
+     * second look agrees: the same slots are refilled in the order the camera sees them.
+     */
+    _fixOrder(seq) {
+      if (seq.length < 2) return false;
+      const idx = seq.map(e => this.doc.indexOf(e));
+      if (idx.some(i => i < 0)) return false;
+      let ok = true; for (let i = 1; i < idx.length; i++) if (idx[i] < idx[i - 1]) ok = false;
+      if (ok) return false;
+      const key = seq.map(e => e.id).join(',');
+      const v = this.orderVotes.get(key) || { votes: 0, last: -1 };
+      if (v.last !== this.frame) v.votes++;
+      v.last = this.frame;
+      this.orderVotes.set(key, v);
+      for (const [k2, x] of this.orderVotes) if (this.frame - x.last > 14) this.orderVotes.delete(k2);
+      if (v.votes < 2) return false;
+      const slots = idx.slice().sort((a, b) => a - b);
+      seq.forEach((e, i) => { this.doc[slots[i]] = e; });
+      this.orderVotes.delete(key); this.changed++;
+      return true;
     }
 
     /** Count this reading of a candidate line and keep the most frequent wording (ties: higher confidence). */
@@ -195,9 +231,9 @@
           used.add(m.i);
           const e = this.doc[m.i];
           if (!k.partial && m.rel === 'full') {
-            e.text = k.text; e.n = k.n; e.conf = k.conf; e.wh = k.wh; e.ind = k.ind;
-          } else if (!k.partial && m.rel === 'eq' && k.conf > (e.conf || 0) + 8) {
-            e.text = k.text; e.n = k.n; e.conf = k.conf;
+            e.text = k.text; e.n = k.n; e.conf = k.conf; e.wh = k.wh; e.ind = k.ind; e.vars = null; this.changed++;
+          } else if (!k.partial && m.rel === 'eq' && e.page == null) {
+            this._reading(e, k);
           }
           if (rich && !k.partial && k.ind != null && e.page == null) { e.wh = k.wh; e.ind = k.ind; }
           e.box = k.l; this.hint = m.i; ent[i] = e; known++;
@@ -266,7 +302,9 @@
         }
       });
       this.lastVisible = visible.map(v => v.entry).filter(e => e.page == null);
-      return { added, visible, waiting, skipped, pages, known, dupes, furthest, pending: this.pending.length };
+      const reordered = this._fixOrder(this.lastVisible.filter((e, i, a) => a.indexOf(e) === i));
+      if (added.length) this.changed++;
+      return { reordered, added, visible, waiting, skipped, pages, known, dupes, furthest, pending: this.pending.length };
     }
 
     /**

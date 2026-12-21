@@ -73,4 +73,23 @@ assert.ok(paras[0].includes('příběhy při svíčce'), 'hyphenated word repair
 assert.strictEqual(blocks.filter(b => b.page != null).length, 2);
 assert.ok(paras.length >= 3, 'paragraph break at the indented line');
 assert.ok(!/\s{2,}/.test(paras.join(' ')));
+{
+  // self-correction: a wrong order and a noisy wording are repaired by later scans
+  const mk2 = (t, y) => ({ text: t, conf: 92, x0: 20, x1: 20 + t.length * 10, y0: y, y1: y + 28 });
+  const A = 'Prvni veta o starem miste na kraji lesa', B = 'Druha veta mluvi o velke rece pod horami', C = 'Treti veta konci pribeh jednoho dlouheho dne';
+  const m = new RL.Merger({ need: 1 });
+  m.push([mk2(B, 40), mk2(C, 84)]); m.push([mk2(A, 40)]);
+  m.doc.length = 0; m.pending.length = 0; m.nextId = 1;
+  m.push([mk2(B, 40)]); m.push([mk2(A, 40)]);                    // build the doc in the wrong order: B then A
+  const wrong = m.doc.map(e => e.text);
+  assert.ok(wrong.length >= 2);
+  m.doc.sort((x, y) => (x.text === B ? -1 : 1));                  // force B before A
+  m.push([mk2(A, 40), mk2(B, 84)]);
+  assert.strictEqual(m.doc[0].text, B, 'one look is not enough to reorder');
+  const r2 = m.push([mk2(A, 40), mk2(B, 84)]);
+  assert.ok(r2.reordered && m.doc[0].text === A && m.doc[1].text === B, 'second look reorders: ' + m.doc.map(e => e.text));
+  const e = m.doc[0], good = e.text;
+  m.push([Object.assign(mk2('Prvni veta o starem rnfste na kraji lesa', 40), { conf: 60 }), mk2(B, 84)]);
+  assert.strictEqual(m.doc[0].text, good, 'one poor reading does not override');
+}
 console.log('OK');
