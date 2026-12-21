@@ -109,6 +109,34 @@
       this.changed = 0;               // bumped whenever stored text or order changes (the app uses it to know when things have settled)
     }
 
+    /** The lines that belong to the page marker at doc[i]: the run before a footer number, or the run after a header number. */
+    _unit(i) {
+      const d = this.doc;
+      if ((d[i].edge || 'bottom') === 'top') { let b = i + 1; while (b < d.length && d[b].page == null) b++; return { a: i, b }; }
+      let a = i; while (a > 0 && d[a - 1].page == null) a--;
+      return { a, b: i + 1 };
+    }
+
+    /**
+     * Keep pages in numeric order: if the page just registered is lower than a page that sits before it in the book
+     * (you scanned page 26 after page 27), its text is moved in front of that page; if it is higher than a page that
+     * sits after it, it moves behind that page. Returns the page it was placed next to, or null.
+     */
+    _placePage(e) {
+      const d = this.doc, i = d.indexOf(e);
+      if (i < 0) return null;
+      const U = this._unit(i), n = e.page;
+      const others = [];
+      d.forEach((m, j) => { if (m.page != null && j !== i) others.push(Object.assign(this._unit(j), { page: m.page })); });
+      let before = null, after = null;
+      for (const V of others) if (V.a < U.a && V.b <= U.a && V.page > n && (!before || V.a < before.a)) before = V;
+      for (const X of others) if (X.a >= U.b && X.page < n && (!after || X.b > after.b)) after = X;
+      const len = U.b - U.a;
+      if (before) { const seg = d.splice(U.a, len); d.splice(before.a, 0, ...seg); this.changed++; return before.page; }
+      if (after) { const seg = d.splice(U.a, len); d.splice(after.b - len, 0, ...seg); this.changed++; return after.page; }
+      return null;
+    }
+
     /** Remember every wording of a line with its confidence; the wording with the most total confidence wins, so later better scans correct earlier ones. */
     _reading(e, k) {
       const v = e.vars || (e.vars = new Map([[e.text, { s: e.conf || 60 }]]));
@@ -304,7 +332,9 @@
       this.lastVisible = visible.map(v => v.entry).filter(e => e.page == null);
       const reordered = this._fixOrder(this.lastVisible.filter((e, i, a) => a.indexOf(e) === i));
       if (added.length) this.changed++;
-      return { reordered, added, visible, waiting, skipped, pages, known, dupes, furthest, pending: this.pending.length };
+      let moved = null;
+      for (const e of added) if (e.page != null) { const near = this._placePage(e); if (near != null) moved = { page: e.page, near }; }
+      return { moved, reordered, added, visible, waiting, skipped, pages, known, dupes, furthest, pending: this.pending.length };
     }
 
     /**
@@ -330,7 +360,8 @@
       const e = { id: this.nextId++, text: String(n), n: 'page ' + n, conf, page: n, edge };
       this.doc.splice(at, 0, e);
       this.pageVotes.delete(key);
-      return { status: 'added', entry: e };
+      const movedNear = this._placePage(e);
+      return { status: 'added', entry: e, moved: movedNear != null, near: movedNear };
     }
   }
 

@@ -35,6 +35,29 @@ const tw = new RL.Merger({ need: 1 });
 tw.push(['Strana dvanact je tady napsana', 'Strana dvanact je tady napsano', 'Item 12 first list entry here', 'Item 13 first list entry here'].map((x, i) => mk(x, 40 + i * 44)));
 assert.strictEqual(tw.doc.length, 4, 'similar lines of one frame are all kept: ' + JSON.stringify(tw.doc.map(e => e.text)));
 
+// a lower page scanned later goes in front of the higher one
+{
+  const q = new RL.Merger({ need: 1 });
+  const L = ['Dvacata sedma strana pocina touto vetou', 'a pokracuje o necem uplne jinem nez predtim'];
+  q.push(L.map((x, i) => mk(x, 40 + i * 44)));
+  q.frame++; q.notePage(27, 'bottom', 90);
+  assert.strictEqual(q.doc[q.doc.length - 1].page, 27);
+  q.push(['Sestadvacata strana vypraveni zacina zde', 'a konci krasnou zavrecnou vetou kapitoly'].map((x, i) => mk(x, 40 + i * 44)));
+  assert.strictEqual(q.doc[q.doc.length - 1].page == null, true, 'new lines are appended first');
+  q.frame++; q.notePage(26, 'bottom', 90);
+  const r = q.notePage(26, 'bottom', 90);
+  const order = q.doc.map(e => e.page != null ? '#' + e.page : e.text.split(' ')[0]);
+  assert.deepStrictEqual(order, ['Sestadvacata', 'a', '#26', 'Dvacata', 'a', '#27'].map((x, i) => x), 'page 26 text sits before page 27: ' + order);
+  assert.ok(r.status === 'known' || r.moved, 'move reported at registration');
+  // higher page scanned later but placed before: moves behind
+  const w = new RL.Merger({ need: 1 });
+  w.push(['Treti stranka obsahu je tady napsana', 'a druha radka teto treti stranky'].map((x, i) => mk(x, 40 + i * 44)));
+  w.frame++; w.notePage(3, 'bottom', 90);
+  w.push(['Ctvrta stranka pribeh dale rozviji', 'a take ma druhou radku textu'].map((x, i) => mk(x, 40 + i * 44)));
+  w.frame++; w.notePage(4, 'bottom', 90);
+  assert.deepStrictEqual(w.doc.filter(e => e.page != null).map(e => e.page), [3, 4]);
+}
+
 // --- EPUB round trip ---
 const ids = m.doc.filter(e => e.page == null).map(e => e.id);
 const state = { title: 'Zkouška & <test> "kniha"', author: 'Nikola', lang: 'ces', uid: '11111111-2222-4333-8444-555555555555',

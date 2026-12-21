@@ -742,7 +742,7 @@
   function applyPageSeen(c, once) {
     const r = merger.notePage(c.n, c.edge, once ? Math.max(c.conf, 90) : c.conf);
     if (r.status === 'added' || r.status === 'known') { stripPage = { n: c.n, edge: c.edge, at: Date.now() }; lastPage = c.n; }   // only confirmed numbers are shown
-    if (r.status === 'added') { note('Page ' + c.n + ' registered (' + (c.edge === 'top' ? 'top' : 'bottom') + ' of the page)'); renderReader(); persist(); }
+    if (r.status === 'added') { note(r.moved ? 'Page ' + c.n + ' is out of order: its text was moved next to page ' + r.near : 'Page ' + c.n + ' registered (' + (c.edge === 'top' ? 'top' : 'bottom') + ' of the page)'); renderReader(); persist(); }
     else if (r.status === 'noanchor') note('Page ' + c.n + ' seen, but no text of this page is read yet');
     else if (r.status === 'known' && stripPage) updateMeta();
     return r;
@@ -811,6 +811,7 @@
     const newLines = r.added.filter(e => e.page == null).length;
     if (newLines) { newSince += newLines; note('Added ' + newLines + ' new line' + (newLines > 1 ? 's' : '')); }
     const corrected = merger.changed !== seenChanged; seenChanged = merger.changed;
+    if (r.moved) note('Page ' + r.moved.page + ' is lower than page ' + r.moved.near + ', so its text was moved in the right place');
     if (r.reordered) note('Line order corrected from the latest scan');
     if (r.added.length || corrected) renderReader(); else { markLines(); updateLatest(); updateMeta(); }
     if (r.added.length || r.visible.length || corrected) persist();

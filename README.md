@@ -29,3 +29,4 @@ Tests: `node test/merge.test.js`, `node test/epub.test.js`.
 
 - Every scan now corrects the book: when a later look shows lines in a different order, the order is fixed after a second agreeing look; each line keeps all its readings and shows the one with the most confidence, so later good scans override the first one.
 - AI tidy is always visible in settings and runs automatically once the text has been quiet for 5 s (never on the last, still-growing paragraph). It needs Claude, so only in the artifact.
+- Pages stay in numeric order: scanning page 26 after page 27 moves page 26's text in front of page 27 as soon as its number is registered.
