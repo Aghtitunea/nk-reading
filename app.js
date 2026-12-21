@@ -739,6 +739,57 @@
     }
     return Object.values(best);
   }
+
+  /**
+   * Second, digits-only look at the six corner/edge cells (top and bottom row, left/middle/right).
+   * Each cell is enlarged, turned to high-contrast grey and read with a digit whitelist, which finds small,
+   * faint or blurry page numbers that the general text pass overlooks.
+   */
+  const cellC = document.createElement('canvas'), cellX = cellC.getContext('2d', { willReadFrequently: true });
+  async function readCornerDigits(src, vis) {
+    const COLS = 3, cw = vis.w / COLS, ch = vis.h * STRIP * 1.15;
+    const sc = Math.min(3, Math.max(1.2, 520 / cw)), W = Math.round(cw * sc), H = Math.round(ch * sc), gap = 36;
+    cellC.width = W; cellC.height = H * 2 * COLS + gap * (2 * COLS - 1);
+    cellX.fillStyle = '#fff'; cellX.fillRect(0, 0, cellC.width, cellC.height);
+    const cells = [];
+    let y = 0;
+    for (const row of ['top', 'bottom']) for (let c = 0; c < COLS; c++) {
+      cells.push({ row, y0: y, y1: y + H });
+      cellX.drawImage(src, vis.x + c * cw, row === 'top' ? vis.y : vis.y + vis.h - ch, cw, ch, 0, y, W, H);
+      y += H + gap;
+    }
+    // stretch contrast so faint print becomes dark on white
+    const im = cellX.getImageData(0, 0, cellC.width, cellC.height), d = im.data;
+    const hist = new Uint32Array(256);
+    for (let i = 0; i < d.length; i += 4) { const g = (d[i] * 3 + d[i + 1] * 6 + d[i + 2]) / 10 | 0; d[i] = g; hist[g]++; }
+    const tot = d.length / 4; let acc = 0, lo = 0, hi = 255;
+    for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc > tot * 0.01) { lo = v; break; } }
+    acc = 0; for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc > tot * 0.30) { hi = v; break; } }
+    const span = Math.max(30, hi - lo);
+    for (let i = 0; i < d.length; i += 4) { const g = d[i], v = Math.max(0, Math.min(255, (g - lo) * 255 / span)); d[i] = d[i + 1] = d[i + 2] = v; }
+    cellX.putImageData(im, 0, 0);
+    const w = await ensureWorker();
+    let data;
+    try { await w.setParameters({ tessedit_pageseg_mode: '11', tessedit_char_whitelist: '0123456789' }); } catch (e) { /* keep defaults */ }
+    try { ({ data } = await w.recognize(cellC, {}, { blocks: true })); }
+    finally { try { await w.setParameters({ tessedit_pageseg_mode: '3', tessedit_char_whitelist: '' }); } catch (e) { /* ignore */ } }
+    let ls = data.lines;
+    if (!ls && data.blocks) ls = data.blocks.flatMap(b => b.paragraphs.flatMap(p => p.lines));
+    const best = {};
+    for (const l of ls || []) {
+      if (!l.bbox) continue;
+      const cy = (l.bbox.y0 + l.bbox.y1) / 2, cell = cells.find(c => cy >= c.y0 - 6 && cy <= c.y1 + 6);
+      if (!cell) continue;
+      const txt = String(l.text || '').replace(/[\s.\-\u2013\u2014\u2022\u00b7|]/g, '');
+      if (!/^[1-9]\d{0,3}$/.test(txt)) continue;                 // a page number is the only thing in its cell
+      const ws = (l.words || []).filter(x => x && x.text);
+      const cf = ws.length ? ws.reduce((a, x) => a + (x.confidence == null ? 70 : x.confidence), 0) / ws.length : (l.confidence == null ? 70 : l.confidence);
+      const n = Number(txt), h = l.bbox.y1 - l.bbox.y0;
+      if (cf < 40 || !plausiblePage(n) || h < H * 0.12 || h > H * 0.8) continue;
+      if (!best[cell.row] || cf > best[cell.row].conf) best[cell.row] = { n, edge: cell.row, conf: cf };
+    }
+    return Object.values(best);
+  }
   function applyPageSeen(c, once) {
     const r = merger.notePage(c.n, c.edge, once ? Math.max(c.conf, 90) : c.conf);
     if (r.status === 'added' || r.status === 'known') { stripPage = { n: c.n, edge: c.edge, at: Date.now() }; lastPage = c.n; }   // only confirmed numbers are shown
@@ -884,8 +935,9 @@
           octx2.drawImage(video, c.x, c.y, c.w, c.h, 0, 0, oc.width, oc.height);
           const lines = await recognizeLines(oc);
           if (running) handle(merger.push(lines, { allowPartial: false }), { kind: 'live', k, cx: c.x, cy: c.y, s: g.s, ox: g.ox, oy: g.oy });
-          if (running && stripTick++ % 2 === 0) {                 // every other round: look for the page number in the top/bottom strips
-            try { (await readPageStrips(video, g.vis)).forEach(c2 => applyPageSeen(c2, false)); } catch (e) { /* strips are optional */ }
+          if (running) {                                          // alternate rounds: general strip text, then digits-only corner cells
+            const odd = stripTick++ % 2 === 1;
+            try { (await (odd ? readCornerDigits : readPageStrips)(video, g.vis)).forEach(c2 => applyPageSeen(c2, false)); } catch (e) { /* page numbers are optional */ }
           }
           prevTiny = grab();
         }
@@ -941,8 +993,9 @@
       const r = merger.push(lines, { allowPartial: true });
       merger.need = 3;
       try {
-        const cands = await readPageStrips(oc, { x: 0, y: 0, w: oc.width, h: oc.height });
-        cands.filter(c2 => c2.conf >= 70).forEach(c2 => applyPageSeen(c2, true));   // one photo is one look
+        const whole = { x: 0, y: 0, w: oc.width, h: oc.height };
+        const cands = (await readPageStrips(oc, whole)).concat(await readCornerDigits(oc, whole));
+        cands.filter(c2 => c2.conf >= 55).forEach(c2 => applyPageSeen(c2, true));   // one photo is one look
       } catch (e) { /* strips are optional */ }
       const W = ov.width, H = ov.height, s = Math.min(W / oc.width, H / oc.height);
       handle(r, { kind: 'photo', k: 1, cx: 0, cy: 0, s, ox: (W - oc.width * s) / 2, oy: (H - oc.height * s) / 2 }, true);
