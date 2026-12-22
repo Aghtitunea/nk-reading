@@ -115,6 +115,7 @@
     const pages = [];
     for (const b of o.blocks) {
       if (!b.segs) continue;
+      if (b.head) { body += '<h2 id="h' + b.segs[0].id + '">' + safe(b.segs.map(x => x.text).join(' ')) + '</h2>\n'; continue; }
       let h = '<p>';
       if (b.startsPage != null) {
         h += '<span epub:type="pagebreak" role="doc-pagebreak" id="pg' + b.startsPage + '" aria-label="' + b.startsPage + '" title="' + b.startsPage + '"></span>';
@@ -164,13 +165,14 @@
       '<dc:identifier id="uid">urn:uuid:' + safe(uid) + '</dc:identifier>\n<dc:title>' + safe(title) + '</dc:title>\n<dc:language>' + lang + '</dc:language>\n' +
       (o.author && o.author.trim() ? '<dc:creator>' + safe(o.author.trim()) + '</dc:creator>\n' : '') +
       '<meta property="dcterms:modified">' + modified + '</meta>\n' +
-      '<meta property="nk:state">' + esc(JSON.stringify(state)) + '</meta>\n</metadata>\n' +
+      '<meta property="nk:state">' + esc(JSON.stringify(state)) + '</meta>\n' + (o.cover ? '<meta name="cover" content="cover-img"/>\n' : '') + '</metadata>\n' +
       '<manifest>\n<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>\n' +
       '<item id="text" href="text.xhtml" media-type="application/xhtml+xml"/>\n' +
       '<item id="bookmarks" href="bookmarks.xhtml" media-type="application/xhtml+xml"/>\n' +
+      (o.cover ? '<item id="cover-img" href="cover.jpg" media-type="image/jpeg" properties="cover-image"/>\n<item id="cover" href="cover.xhtml" media-type="application/xhtml+xml"/>\n' : '') +
       '<item id="css" href="style.css" media-type="text/css"/>\n</manifest>\n' +
-      '<spine><itemref idref="text"/><itemref idref="bookmarks"/></spine>\n</package>\n';
-    const css = 'body{line-height:1.6}\nh1{font-size:1.3em}\n.bm{color:#2f62c9;font-weight:bold}\n';
+      '<spine>' + (o.cover ? '<itemref idref="cover" linear="yes"/>' : '') + '<itemref idref="text"/><itemref idref="bookmarks"/></spine>\n</package>\n';
+    const css = 'body{line-height:1.6}\nh1{font-size:1.3em}\nh2{font-size:1.15em;margin:1.6em 0 .6em;border-bottom:1px solid #999}\n.bm{color:#2f62c9;font-weight:bold}\n';
     const container = '<?xml version="1.0" encoding="UTF-8"?>\n<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">\n' +
       '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>\n</container>\n';
     return zip([
@@ -181,7 +183,7 @@
       { name: 'OEBPS/text.xhtml', data: textX },
       { name: 'OEBPS/bookmarks.xhtml', data: bmX },
       { name: 'OEBPS/style.css', data: css },
-    ]);
+    ].concat(o.cover ? [{ name: 'OEBPS/cover.jpg', data: o.cover }, { name: 'OEBPS/cover.xhtml', data: page(lang, title, '<div style="text-align:center"><img src="cover.jpg" alt="' + safe(title) + '" style="max-width:100%;max-height:95vh"/></div>\n') }] : []));
   }
 
   /** Restores the state stored by buildEpub. Returns the state, {foreign:true,title} for other EPUBs, or throws. */
@@ -192,7 +194,9 @@
     const opf = await text(m[1]);
     const mm = /<meta[^>]*property="nk:state"[^>]*>([\s\S]*?)<\/meta>/.exec(opf);
     if (!mm) { const t = /<dc:title[^>]*>([\s\S]*?)<\/dc:title>/.exec(opf); return { foreign: true, title: t ? unesc(t[1]) : '' }; }
-    return JSON.parse(unesc(mm[1]));
+    const st = JSON.parse(unesc(mm[1]));
+    if (z.names.includes('OEBPS/cover.jpg')) st.cover = await z.read('OEBPS/cover.jpg');
+    return st;
   }
 
   const api = { zip, unzip, crc32, buildEpub, parseEpub };

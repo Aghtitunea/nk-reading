@@ -32,3 +32,12 @@ Tests: `node test/merge.test.js`, `node test/epub.test.js`.
 - Pages stay in numeric order: scanning page 26 after page 27 moves page 26's text in front of page 27 as soon as its number is registered.
 - Page numbers: besides the strip text pass, a digits-only pass reads the six edge cells (top/bottom, left/middle/right) enlarged and contrast-stretched, which finds small, faint, blurry corner numbers.
 - Plain web address (GitHub Pages): Claude is not built in there, so settings has a field for your own Anthropic API key (stored only in this browser, sent only to api.anthropic.com) which powers AI tidy and translation. Claude's own read-aloud voices exist only in the artifact.
+
+## Round 4
+
+- **Compact UI** for small phones: the camera pane shows only while scanning or after a photo (× closes it), the bar is a single row of icons, the translation switch lives in the thin status line, text size goes down to 10 px.
+- **Page number at the bottom**: corner digits are read every round, a number next to a known page is accepted at once, and new lines that arrive while a footer number is visible are placed above it (they belong to that page).
+- **Running headers** (small repeated lines at the top) are shown muted, are never read aloud, translated, tidied or exported. **Headings** (taller type, or a short centred/capitalised line alone in its space) become their own paragraph with a distinct style, are written as `<h2>` in the EPUB and as `== heading ==` in text export. Both are heuristics from geometry; check them on a real book.
+- **Read aloud**: tap a paragraph → "Read from here" / "Bookmark". The player has previous, pause/resume, next and stop (granularity is a paragraph).
+- **Cover photo**: Book sheet → take or choose a picture, crop to 2:3 (drag, pinch or slider, rotate), stored in the EPUB as the cover image.
+- **Lock** (🔓/🔒): stops recognition completely so the text stays as it is; persists across reloads. After ~25 s without any change the app suggests it.

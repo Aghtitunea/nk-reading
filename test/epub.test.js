@@ -58,6 +58,30 @@ assert.strictEqual(tw.doc.length, 4, 'similar lines of one frame are all kept: '
   assert.deepStrictEqual(w.doc.filter(e => e.page != null).map(e => e.page), [3, 4]);
 }
 
+// running header and heading
+{
+  const g = (text, y0, h, x0, x1) => ({ text, conf: 94, x0, x1: x1 || x0 + text.length * 13, y0, y1: y0 + h });
+  const hm = new RL.Merger({ need: 1 });
+  const body = ['Ona dlouho stala u okna a divala se ven', 'na dvur kde se hrali deti i psi dohromady', 'a nemohla se rozhodnout co ma udelat dal', 'protoze vsechno bylo najednou tak jine nez'];
+  for (let f = 0; f < 2; f++) hm.push([g('KNIHA PRVNI', 30, 28, 210, 380), ...body.map((x, i) => g(x, 130 + i * 40, 28, 40, 560))]);
+  const b1 = RL.reflow(hm.doc);
+  assert.ok(b1[0].run && b1[0].text === 'KNIHA PRVNI', 'running header is not body text: ' + JSON.stringify(b1.map(b => b.run ? 'RUN' : b.segs && b.segs.length)));
+  assert.strictEqual(b1.filter(b => b.segs && !b.head).length >= 1, true);
+  const hh = new RL.Merger({ need: 1 });
+  for (let f = 0; f < 2; f++) hh.push([g('Konec predchozi kapitoly byl tichy', 20, 28, 40, 560), g('II. Navrat domu', 100, 46, 200, 400),
+    g('Vratila se ve stredu vecer kdyz uz', 190, 28, 40, 560), g('slunce zapadalo za kopcem nad vesnici', 230, 28, 40, 560), g('a nikdo ji nevyhlizel u branky', 270, 28, 40, 560)]);
+  const b2 = RL.reflow(hh.doc);
+  assert.ok(b2.some(b => b.head && b.segs[0].text === 'II. Navrat domu'), 'heading detected: ' + JSON.stringify(b2.map(b => b.head ? 'H' : b.run ? 'RUN' : 'p')));
+  assert.ok(b2.filter(b => b.segs && !b.head).length === 2, 'heading splits paragraphs');
+  // text scanned right after a footer number lands above it
+  const em = new RL.Merger({ need: 1 });
+  em.push(['Prvni radek starsi stranky je tady', 'druhy radek starsi stranky je tady taky'].map((x, i) => g(x, 40 + i * 40, 28, 40, 560)));
+  em.frame++; em.notePage(8, 'bottom', 95);
+  em.push(['Uplne novy radek nad cislem stranky', 'a dalsi radek jeste nad cislem stranky'].map((x, i) => g(x, 40 + i * 40, 28, 40, 560)), { edgeMarker: { page: 8, edge: 'bottom' } });
+  const o = em.doc.map(e => e.page != null ? '#' + e.page : e.text.split(' ')[0]);
+  assert.deepStrictEqual(o, ['Prvni', 'druhy', 'Uplne', 'a', '#8'], 'new lines above the footer number: ' + o);
+}
+
 // --- EPUB round trip ---
 const ids = m.doc.filter(e => e.page == null).map(e => e.id);
 const state = { title: 'Zkouška & <test> "kniha"', author: 'Nikola', lang: 'ces', uid: '11111111-2222-4333-8444-555555555555',

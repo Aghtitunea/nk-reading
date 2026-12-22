@@ -58,13 +58,16 @@
   const tidyMap = store.get('rl.tidy', {});
   const trMap = store.get('rl.trans', {});            // hash(source text) + ':' + language -> translation
   let trMode = 'orig';                                // 'orig' | 'tr'
+  const slim = e => ({ id: e.id, text: e.text, n: e.n, conf: e.conf, wh: e.wh, ind: e.ind, page: e.page, edge: e.edge, hh: e.hh, cen: e.cen, gu: e.gu, gd: e.gd, t1: e.t1, nt: e.nt });
+  let locked = !!saved.locked;                       // recognition off: the text stays exactly as it is
+  let coverUrl = store.get('rl.cover', '');           // data: URL of the cropped cover (2:3)
   let saveTimer = 0;
   function persist() {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
       store.set('rl.book', {
-        doc: merger.doc.map(e => ({ id: e.id, text: e.text, n: e.n, conf: e.conf, wh: e.wh, ind: e.ind, page: e.page, edge: e.edge })),
-        marks, pos,
+        doc: merger.doc.map(slim),
+        marks, pos, locked,
       });
     }, 600);
   }
@@ -104,13 +107,18 @@
       frag.append(h, s, l);
     }
     for (const b of blocks) {
+      if (b.run) {                                   // a running header is not part of the text: shown small and quiet, never read or exported
+        const d = document.createElement('div'); d.className = 'rh'; d.textContent = b.text; d.setAttribute('role', 'note');
+        frag.appendChild(d); continue;
+      }
       if (b.page != null) {
         const d = document.createElement('div'); d.className = 'pg';
         d.textContent = b.edge === 'top' ? 'page ' + b.page : 'end of page ' + b.page;
         d.setAttribute('role', 'separator'); d.setAttribute('aria-label', 'Page ' + b.page);
         frag.appendChild(d); continue;
       }
-      const p = document.createElement('p');
+      const p = document.createElement(b.head ? 'h2' : 'p');
+      if (b.head) p.className = 'hd';
       const ids = b.segs.map(s => s.id);
       const info = paraDisplayText(b);
       if (info.tidy || info.tr) {
@@ -125,8 +133,8 @@
           spans.set(seg.id, s); lineEls.push({ el: s, ids: [seg.id] }); p.appendChild(s);
         });
       }
-      if (info.tr) p.className = 'tr'; else if (trMode === 'tr' && S.trLang !== S.lang && info.src.length > 12) p.className = 'untr';
-      paraEls.push({ el: p, ids, text: info.text, lang: info.lang });
+      if (info.tr) { if (!b.head) p.classList.add('tr'); } else if (trMode === 'tr' && S.trLang !== S.lang && info.src.length > 2) p.classList.add('untr');
+      paraEls.push({ el: p, ids, text: info.text, lang: info.lang, head: !!b.head });
       frag.appendChild(p);
     }
     reader.replaceChildren(frag);
@@ -149,21 +157,35 @@
   }
   function scrollToId(id) { const el = spans.get(id); if (el) scrollToEl(el, 0.3); }
 
-  reader.addEventListener('click', e => {
-    const s = e.target.closest('.l'); if (!s) return;
-    const id = Number(s.dataset.id);
-    const owner = lineEls.find(L => L.el === s);               // a tidied or translated paragraph is one tappable unit
-    const group = owner ? owner.ids : [id];
+  // Tap a paragraph: a small menu offers "Read from here" and "Bookmark" (a tap must not do anything surprising by itself).
+  let menuFor = null;
+  const hideMenu = () => { $('pmenu').hidden = true; menuFor = null; };
+  function toggleMark(group) {
     const had = group.filter(i => marks.includes(i));
     marks = marks.filter(i => !group.includes(i));
     if (!had.length) marks.push(group[0]);
-    markLines(); persist(); chip(had.length ? 'Bookmark removed' : 'Bookmark added \u00b7 see \u2691 Book', 1800);
+    markLines(); persist(); chip(had.length ? 'Bookmark removed' : 'Bookmark added \u00b7 see \u2691 in the bar', 1800);
+  }
+  reader.addEventListener('click', e => {
+    const s = e.target.closest('.l'); if (!s) { hideMenu(); return; }
+    const id = Number(s.dataset.id);
+    const owner = lineEls.find(L => L.el === s);               // a tidied or translated paragraph is one tappable unit
+    const pi = paraEls.findIndex(P => P.ids.includes(id));
+    if (menuFor && menuFor.el === s) { hideMenu(); return; }
+    menuFor = { el: s, group: owner ? owner.ids : [id], para: pi };
+    const m = $('pmenu'); m.hidden = false;
+    const rb = $('rbox').getBoundingClientRect(), r = s.getBoundingClientRect(), mw = m.offsetWidth, mh = m.offsetHeight;
+    let top = r.bottom - rb.top + 4; if (top + mh > rb.height - 6) top = Math.max(30, r.top - rb.top - mh - 4);
+    m.style.top = top + 'px'; m.style.left = Math.max(6, Math.min(rb.width - mw - 6, r.left - rb.left)) + 'px';
+    $('pmMark').textContent = (menuFor.group.some(i => marks.includes(i)) ? '\u2715 Remove bookmark' : '\u2691 Bookmark');
   });
+  $('pmRead').onclick = () => { const f = menuFor; hideMenu(); if (f && f.para >= 0) startReading(f.para); };
+  $('pmMark').onclick = () => { const f = menuFor; hideMenu(); if (f) toggleMark(f.group); };
   ['touchstart', 'wheel', 'pointerdown', 'keydown'].forEach(ev =>
     textPane.addEventListener(ev, () => { lastUserTouch = Date.now(); }, { passive: true }));
   let posTimer = 0;
   textPane.addEventListener('scroll', () => {
-    updateLatest();
+    hideMenu(); updateLatest();
     clearTimeout(posTimer);
     posTimer = setTimeout(() => { const a = firstVisible(); if (a) { pos = a.L.ids[0]; persist(); } updateMeta(); }, 500);
   }, { passive: true });
@@ -226,8 +248,8 @@
   }
   $('gear').onclick = () => setSheet(!sheetOpen());
   $('close').onclick = () => setSheet(false);
-  $('smaller').onclick = () => { S.size = Math.max(14, S.size - 2); applySettings(); };
-  $('bigger').onclick = () => { S.size = Math.min(48, S.size + 2); applySettings(); };
+  $('smaller').onclick = () => { S.size = Math.max(10, S.size - 1); applySettings(); };
+  $('bigger').onclick = () => { S.size = Math.min(48, S.size + 1); applySettings(); };
   $('size').oninput = e => { S.size = Number(e.target.value); applySettings(); };
   $('font').onchange = e => { S.font = e.target.value; applySettings(); };
   $('spacing').onchange = e => { S.spacing = e.target.value; applySettings(); };
@@ -249,7 +271,7 @@
     openBook();
   };
   function fullText() {
-    return RL.reflow(merger.doc).map(b => b.page != null ? '\u2014 ' + (b.edge === 'top' ? 'page ' : 'end of page ') + b.page + ' \u2014' : paraDisplayText(b).text).join('\n\n');
+    return RL.reflow(merger.doc).filter(b => !b.run).map(b => b.page != null ? '\u2014 ' + (b.edge === 'top' ? 'page ' : 'end of page ') + b.page + ' \u2014' : paraDisplayText(b).text).join('\n\n');
   }
   $('copy').onclick = async () => {
     try { await navigator.clipboard.writeText(fullText()); $('info').textContent = 'Copied.'; }
@@ -262,7 +284,7 @@
     merger.doc.length = 0; merger.pending.length = 0; marks = []; curId = null; pos = null; curSet = new Set();
     Object.keys(tidyMap).forEach(k => delete tidyMap[k]); store.set('rl.tidy', tidyMap);
     Object.keys(trMap).forEach(k => delete trMap[k]); store.set('rl.trans', trMap); trMode = 'orig';
-    framePage = lastPage = null;
+    framePage = lastPage = null; coverUrl = ''; store.set('rl.cover', ''); showCover(); setLock(false);
     renderReader(); persist(); clearArmed = false; $('clear').textContent = 'Clear saved book'; $('info').textContent = 'Cleared.';
   };
 
@@ -275,7 +297,7 @@
   }
   function liveMarks() { return marks.filter(id => docIndex(id) >= 0); }
   function fillBook() {
-    $('bTitle').value = meta.title; $('bAuthor').value = meta.author;
+    $('bTitle').value = meta.title; $('bAuthor').value = meta.author; showCover();
     const list = $('bmList'); list.replaceChildren();
     const rows = liveMarks().map(id => ({ id, i: docIndex(id) })).sort((a, b) => a.i - b.i);
     if (!rows.length) {
@@ -324,7 +346,7 @@
     const tidy = {};
     RL.reflow(merger.doc).filter(b => b.segs).forEach(b => { const h = RL.hash(RL.paraText(b)); if (tidyMap[h]) tidy[h] = tidyMap[h]; });
     return { title: meta.title, author: meta.author, lang: S.lang, uid: meta.uid, marks: liveMarks(), pos: pos != null && docIndex(pos) >= 0 ? pos : null, tidy,
-      doc: merger.doc.map(e => ({ id: e.id, text: e.text, n: e.n, conf: e.conf, wh: e.wh, ind: e.ind, page: e.page, edge: e.edge })) };
+      doc: merger.doc.map(slim) };
   }
   function makeEpub() {
     const st = bookState();
@@ -332,11 +354,11 @@
       .sort((a, b) => docIndex(a.id) - docIndex(b.id));
     const stopped = st.pos != null ? { page: pageLabel(docIndex(st.pos)) } : null;
     return RL.buildEpub({ title: st.title, author: st.author, lang: LANGS[S.lang].two, uid: st.uid, blocks: exportBlocks(),
-      marks: st.marks, pos: st.pos, bookmarkInfo: info, stoppedInfo: stopped, state: st });
+      marks: st.marks, pos: st.pos, bookmarkInfo: info, stoppedInfo: stopped, state: st, cover: coverUrl ? dataUrlBytes(coverUrl) : null });
   }
   function makeText() {
     const head = (meta.title ? meta.title + '\n' + (meta.author ? meta.author + '\n' : '') + '\n' : '');
-    return head + exportBlocks().map(b => b.page != null ? '[' + (b.edge === 'top' ? 'page ' : 'end of page ') + b.page + ']'
+    return head + exportBlocks().filter(b => !b.run).map(b => b.head ? '\n== ' + RL.paraText(b) + ' ==' : b.page != null ? '[' + (b.edge === 'top' ? 'page ' : 'end of page ') + b.page + ']'
       : (marks.some(m => b.segs.some(sg => sg.id === m)) ? '\u2691 ' : '') + (b.text != null ? b.text : RL.paraText(b))).join('\n\n') + '\n';
   }
   async function saveFile(name, blob) {
@@ -391,6 +413,7 @@
     meta.title = st.title || ''; meta.author = st.author || ''; meta.uid = st.uid || uuid(); saveMeta();
     if (st.lang && LANGS[st.lang]) S.lang = st.lang;
     Object.keys(tidyMap).forEach(k => delete tidyMap[k]); Object.assign(tidyMap, st.tidy || {}); store.set('rl.tidy', tidyMap);
+    coverUrl = st.cover && st.cover.length ? bytesDataUrl(st.cover) : ''; store.set('rl.cover', coverUrl); showCover();
     trMode = 'orig'; curId = null; curSet = new Set(); framePage = lastPage = stripPage = null;
     applySettings(); renderReader(); persist();
     fillBook();
@@ -413,6 +436,82 @@
   };
   $('doReplace').onclick = () => { if (pendingBook) { const st = pendingBook; pendingBook = null; $('askReplace').hidden = true; applyBook(st); } };
   $('noReplace').onclick = () => { pendingBook = null; $('askReplace').hidden = true; };
+
+  // ---------- cover photo with a 2:3 crop ----------
+  function showCover() { $('coverImg').hidden = !coverUrl; if (coverUrl) $('coverImg').src = coverUrl; $('coverDel').hidden = !coverUrl; }
+  const cv = $('cropCv'), cx = cv.getContext('2d');
+  let cImg = null, cs = 1, cmin = 1, cox = 0, coy = 0, cf = { x: 0, y: 0, w: 0, h: 0 };
+  function cropLayout() {
+    const d = window.devicePixelRatio || 1;
+    cv.width = Math.round(cv.clientWidth * d); cv.height = Math.round(cv.clientHeight * d);
+    const w = Math.min(cv.width * 0.82, cv.height * 0.8 * 2 / 3);
+    cf = { w, h: w * 1.5, x: (cv.width - w) / 2, y: (cv.height - w * 1.5) / 2 };
+    cmin = Math.max(cf.w / cImg.width, cf.h / cImg.height);
+    const z = Number($('cropZoom').value) / 100;
+    cs = cmin * (1 + z * 3);
+    cox = cf.x + cf.w / 2 - cImg.width * cs / 2; coy = cf.y + cf.h / 2 - cImg.height * cs / 2;
+    clampCrop(); drawCrop();
+  }
+  function clampCrop() {
+    cox = Math.min(cf.x, Math.max(cf.x + cf.w - cImg.width * cs, cox));
+    coy = Math.min(cf.y, Math.max(cf.y + cf.h - cImg.height * cs, coy));
+  }
+  function drawCrop() {
+    cx.fillStyle = '#111'; cx.fillRect(0, 0, cv.width, cv.height);
+    cx.drawImage(cImg, cox, coy, cImg.width * cs, cImg.height * cs);
+    cx.fillStyle = 'rgba(0,0,0,.6)';
+    cx.beginPath(); cx.rect(0, 0, cv.width, cv.height); cx.rect(cf.x, cf.y, cf.w, cf.h); cx.fill('evenodd');
+    cx.strokeStyle = '#fff'; cx.lineWidth = 2; cx.strokeRect(cf.x, cf.y, cf.w, cf.h);
+    cx.strokeStyle = 'rgba(255,255,255,.35)'; cx.lineWidth = 1; cx.beginPath();
+    for (let i = 1; i < 3; i++) { cx.moveTo(cf.x + cf.w * i / 3, cf.y); cx.lineTo(cf.x + cf.w * i / 3, cf.y + cf.h); cx.moveTo(cf.x, cf.y + cf.h * i / 3); cx.lineTo(cf.x + cf.w, cf.y + cf.h * i / 3); }
+    cx.stroke();
+  }
+  function setCropZoom(z, fx, fy) {                       // zoom around a point (default: the middle of the frame)
+    z = Math.max(0, Math.min(1, z)); $('cropZoom').value = Math.round(z * 100);
+    const px = fx == null ? cf.x + cf.w / 2 : fx, py = fy == null ? cf.y + cf.h / 2 : fy;
+    const ns = cmin * (1 + z * 3), k = ns / cs;
+    cox = px - (px - cox) * k; coy = py - (py - coy) * k; cs = ns; clampCrop(); drawCrop();
+  }
+  $('cropZoom').oninput = e => setCropZoom(Number(e.target.value) / 100);
+  const ptrs = new Map(); let pinch0 = 0, pinchZ = 0;
+  cv.addEventListener('pointerdown', e => { cv.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, [e.offsetX, e.offsetY]);
+    if (ptrs.size === 2) { const [a, b] = [...ptrs.values()]; pinch0 = Math.hypot(a[0] - b[0], a[1] - b[1]); pinchZ = Number($('cropZoom').value) / 100; } });
+  cv.addEventListener('pointermove', e => {
+    if (!ptrs.has(e.pointerId)) return;
+    const d = window.devicePixelRatio || 1, pv = ptrs.get(e.pointerId); ptrs.set(e.pointerId, [e.offsetX, e.offsetY]);
+    if (ptrs.size === 2 && pinch0) { const [a, b] = [...ptrs.values()]; setCropZoom(pinchZ + (Math.hypot(a[0] - b[0], a[1] - b[1]) / pinch0 - 1) * 1.2, (a[0] + b[0]) / 2 * d, (a[1] + b[1]) / 2 * d); }
+    else { cox += (e.offsetX - pv[0]) * d; coy += (e.offsetY - pv[1]) * d; clampCrop(); drawCrop(); }
+  });
+  ['pointerup', 'pointercancel'].forEach(t => cv.addEventListener(t, e => { ptrs.delete(e.pointerId); pinch0 = 0; }));
+  function openCrop(img) {
+    cImg = img; cox = coy = 0; $('cropZoom').value = 0; $('cropper').hidden = false;
+    requestAnimationFrame(() => { cs = 1; cropLayout(); setCropZoom(0); });
+  }
+  $('cropRot').onclick = () => {
+    const c = document.createElement('canvas'); c.width = cImg.height; c.height = cImg.width;
+    const g = c.getContext('2d'); g.translate(c.width, 0); g.rotate(Math.PI / 2); g.drawImage(cImg, 0, 0); cImg = c;
+    cox = coy = 0; cs = 1; cropLayout(); setCropZoom(0);
+  };
+  $('cropNo').onclick = () => { $('cropper').hidden = true; cImg = null; };
+  $('cropOk').onclick = () => {
+    const out = document.createElement('canvas'); out.width = 400; out.height = 600;
+    out.getContext('2d').drawImage(cImg, (cf.x - cox) / cs, (cf.y - coy) / cs, cf.w / cs, cf.h / cs, 0, 0, 400, 600);
+    coverUrl = out.toDataURL('image/jpeg', 0.85); store.set('rl.cover', coverUrl); showCover();
+    $('cropper').hidden = true; cImg = null; $('bookInfo').textContent = 'Cover saved. It goes into the EPUB when you save it.';
+  };
+  $('coverFile').onchange = async ev => {
+    const f = ev.target.files && ev.target.files[0]; ev.target.value = '';
+    if (!f) return;
+    try {
+      let bmp; try { bmp = await createImageBitmap(f, { imageOrientation: 'from-image' }); } catch (e) { bmp = await createImageBitmap(f); }
+      const k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height)), c = document.createElement('canvas');
+      c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k); c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+      openCrop(c);
+    } catch (e) { $('bookInfo').textContent = 'Could not open that picture: ' + (e && e.message ? e.message : e); }
+  };
+  $('coverDel').onclick = () => { coverUrl = ''; store.set('rl.cover', ''); showCover(); };
+  const dataUrlBytes = u => { const b = atob(u.split(',')[1]), a = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) a[i] = b.charCodeAt(i); return a; };
+  const bytesDataUrl = u8 => { let b = ''; for (let i = 0; i < u8.length; i += 8192) b += String.fromCharCode.apply(null, u8.subarray(i, i + 8192)); return 'data:image/jpeg;base64,' + btoa(b); };
 
   // ---------- AI tidy (only when running as a Claude artifact) ----------
   let sampleFn = null;
@@ -468,7 +567,7 @@
   /** Tidy untidied paragraphs with Claude. `auto` = background run: skips the last paragraph while scanning, stays quiet. */
   async function tidyRun(auto) {
     if (!sampleFn || tidyBusy || Date.now() < tidyBackoff) return 0;
-    let blocks = RL.reflow(merger.doc).filter(b => b.segs).map(RL.paraText);
+    let blocks = RL.reflow(merger.doc).filter(b => b.segs && !b.head).map(RL.paraText);
     if (auto && running) blocks = blocks.slice(0, -1);           // the last paragraph is probably still being read
     const paras = RL.reflow(merger.doc).filter(b => b.segs).map(RL.paraText);
     const todo = [...new Set(blocks.filter(t => t.length > 20 && !tidyMap[RL.hash(t)]))];
@@ -513,11 +612,13 @@
   $('tidyBtn').onclick = () => tidyRun(false);
   $('autoTidy').onchange = e => { S.autoTidy = e.target.checked; applySettings(); };
   // background: when the text has been quiet for a few seconds, tidy what is finished
-  let quietSig = '', quietSince = Date.now();
+  let quietSig = '', quietSince = Date.now(), lockHinted = false;
   setInterval(() => {
     const sig = merger.doc.length + ':' + merger.changed + ':' + trMode;
     if (sig !== quietSig) { quietSig = sig; quietSince = Date.now(); return; }
     if (S.autoTidy && sampleFn && !tidyBusy && Date.now() - quietSince > 5000 && !document.hidden) tidyRun(true);
+    if (running && !locked && merger.doc.length > 5 && Date.now() - quietSince > 25000 && !lockHinted) { lockHinted = true; chip('The text looks stable. Tap the lock to stop recognition and keep it as it is.', 7000); }
+    if (Date.now() - quietSince < 3000) lockHinted = false;
   }, 2000);
 
   // ---------- translation (Claude when available, else the browser's own translator) ----------
@@ -526,7 +627,7 @@
   function sourceTexts() {
     return [...new Set(RL.reflow(merger.doc).filter(b => b.segs).map(b => { const raw = RL.paraText(b); return (S.tidy && tidyMap[RL.hash(raw)]) || raw; }))];
   }
-  function missingTr() { return sourceTexts().filter(t => t.length > 12 && !trMap[trKey(t, S.trLang)]); }
+  function missingTr() { return sourceTexts().filter(t => t.length > 2 && !trMap[trKey(t, S.trLang)]); }
   function updateTrUI() {
     const same = S.trLang === S.lang, can = !!(sampleFn || nativeTr);
     $('trSeg').hidden = same || !can || !merger.doc.length;
@@ -581,7 +682,7 @@
       trMode = 'tr'; renderReader();
       if (n) chip('Translated ' + n + ' paragraph' + (n === 1 ? '' : 's'), 3000);
     } catch (e) {
-      trMode = missingTr().length === sourceTexts().filter(t => t.length > 12).length ? 'orig' : 'tr';
+      trMode = missingTr().length === sourceTexts().filter(t => t.length > 2).length ? 'orig' : 'tr';
       renderReader();
       const m = e && e.code === 'not_granted' ? 'Translation is not allowed here.' : e && e.code === 'rate_limited' ? 'Too many requests, try again in a minute.'
         : 'Could not translate: ' + (e && e.message ? e.message : e);
@@ -628,7 +729,7 @@
         if (token.stop) return;
         try { await claudeTTS.speak(chunks[i], { language: L.two, rate: Math.min(1.5, Math.max(0.7, S.rate)), voice: S.cvoice }); }
         catch (e) {
-          if (e && e.code === 'viewer_stopped') { token.stop = true; return; }
+          if (token.stop || (e && e.code === 'viewer_stopped')) { token.stop = true; return; }
           token.claudeFailed = true;
           chip(e && e.code === 'rate_limited' ? 'Claude voice limit reached, switching to the device voice' : 'Claude voice is unavailable, switching to the device voice', 5000);
           break;
@@ -643,25 +744,33 @@
     }
     const err = new Error('no voice'); err.code = 'no_voice'; throw err;
   }
-  function setSpeakUI(on) { $('speak').innerHTML = on ? '&#9632; Stop' : '&#9654; Read aloud'; $('speak').classList.toggle('primary', !on); }
-  function stopReading() {
+  let readIdx = -1, paused = false;
+  function setSpeakUI(on) {
+    $('app').classList.toggle('reading', on || paused);
+    $('player').hidden = !(on || paused);
+    $('pPause').innerHTML = paused ? '&#9654;' : '&#9208;'; $('pPause').setAttribute('aria-label', paused ? 'Resume' : 'Pause');
+    $('speak').innerHTML = '&#9654;';
+    $('pinfo').textContent = readIdx >= 0 ? (paused ? 'Paused \u00b7 ' : '') + (readIdx + 1) + ' / ' + paraEls.length : '';
+  }
+  /** keep = leave the position so Resume can continue; otherwise forget it. */
+  function stopReading(keep) {
     if (reading) reading.stop = true;
     reading = null;
     try { if (synth) synth.cancel(); } catch (e) { /* ignore */ }
     try { if (claudeTTS) claudeTTS.stop(); } catch (e) { /* ignore */ }
-    sayIdx = -1; setSpeakUI(false); markLines();
+    sayIdx = -1; if (!keep) { paused = false; readIdx = -1; } setSpeakUI(false); markLines();
   }
   function readStartIndex() {
     const top = textPane.getBoundingClientRect().top + 12;
     return Math.max(0, paraEls.findIndex(P => P.el.getBoundingClientRect().bottom > top));
   }
-  async function startReading() {
+  async function startReading(from) {
     if (!paraEls.length) { chip('Nothing to read yet', 2500); return; }
     stopReading();
-    const token = { stop: false }; reading = token; setSpeakUI(true);
+    const token = { stop: false }; reading = token; paused = false; setSpeakUI(true);
     try {
-      for (let i = readStartIndex(); i < paraEls.length && !token.stop; i++) {
-        sayIdx = i; markLines();
+      for (let i = Number.isInteger(from) ? Math.max(0, Math.min(paraEls.length - 1, from)) : readStartIndex(); i < paraEls.length && !token.stop; i++) {
+        sayIdx = readIdx = i; markLines(); setSpeakUI(true);
         const r = paraEls[i].el.getBoundingClientRect(), pr = textPane.getBoundingClientRect();
         if (r.top < pr.top || r.bottom > pr.bottom) scrollToEl(paraEls[i].el, 0.15);
         await speakText(paraEls[i].text, token, paraEls[i].lang);
@@ -675,6 +784,14 @@
     }
     if (reading === token) stopReading();
   }
+  const jump = d => { const base = readIdx >= 0 ? readIdx : readStartIndex(); const to = base + d; if (to >= 0 && to < paraEls.length) startReading(to); else if (to >= paraEls.length) stopReading(); };
+  $('pPrev').onclick = () => jump(-1);
+  $('pNext').onclick = () => jump(1);
+  $('pStop').onclick = () => stopReading();
+  $('pPause').onclick = () => {
+    if (paused) { const i = readIdx; paused = false; startReading(i); }       // resume at the start of the paragraph that was playing
+    else if (reading) { const i = readIdx; stopReading(true); paused = true; readIdx = i; setSpeakUI(false); }
+  };
   $('speak').onclick = () => (reading ? stopReading() : startReading());
 
   // ---------- OCR worker ----------
@@ -833,7 +950,8 @@
     return Object.values(best);
   }
   function applyPageSeen(c, once) {
-    const r = merger.notePage(c.n, c.edge, once ? Math.max(c.conf, 90) : c.conf);
+    const near = merger.doc.some(e => e.page != null && e.page !== c.n && Math.abs(e.page - c.n) <= 2);   // the next or previous page: believe it at once
+    const r = merger.notePage(c.n, c.edge, once || (near && c.conf >= 55) ? Math.max(c.conf, 90) : c.conf);
     if (r.status === 'added' || r.status === 'known') { stripPage = { n: c.n, edge: c.edge, at: Date.now() }; lastPage = c.n; }   // only confirmed numbers are shown
     if (r.status === 'added') { note(r.moved ? 'Page ' + c.n + ' is out of order: its text was moved next to page ' + r.near : 'Page ' + c.n + ' registered (' + (c.edge === 'top' ? 'top' : 'bottom') + ' of the page)'); renderReader(); persist(); }
     else if (r.status === 'noanchor') note('Page ' + c.n + ' seen, but no text of this page is read yet');
@@ -976,10 +1094,11 @@
           oc.width = Math.round(c.w * k); oc.height = Math.round(c.h * k);
           octx2.drawImage(video, c.x, c.y, c.w, c.h, 0, 0, oc.width, oc.height);
           const lines = await recognizeLines(oc);
-          if (running) handle(merger.push(lines, { allowPartial: false }), { kind: 'live', k, cx: c.x, cy: c.y, s: g.s, ox: g.ox, oy: g.oy });
+          const em = stripPage && Date.now() - stripPage.at < 10000 ? { page: stripPage.n, edge: stripPage.edge } : null;
+          if (running) handle(merger.push(lines, { allowPartial: false, edgeMarker: em }), { kind: 'live', k, cx: c.x, cy: c.y, s: g.s, ox: g.ox, oy: g.oy });
           if (running) {                                          // alternate rounds: general strip text, then digits-only corner cells
-            const odd = stripTick++ % 2 === 1;
-            try { (await (odd ? readCornerDigits : readPageStrips)(video, g.vis)).forEach(c2 => applyPageSeen(c2, false)); } catch (e) { /* page numbers are optional */ }
+            const full = stripTick++ % 3 === 2;          // the digits-only corner pass every round (cheap), the general strip text every third
+            try { (await (full ? readPageStrips : readCornerDigits)(video, g.vis)).forEach(c2 => applyPageSeen(c2, false)); } catch (e) { /* page numbers are optional */ }
           }
           prevTiny = grab();
         }
@@ -989,7 +1108,8 @@
   }
 
   async function startCamera() {
-    $('empty').hidden = true;
+    if (locked) { chip('Text is locked. Tap the lock to scan again.', 3000); return; }
+    $('app').classList.add('cam'); $('empty').hidden = true;
     photo.hidden = true;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
@@ -1001,7 +1121,7 @@
       ensureWorker().then(() => tick()).catch(err => chip('Could not load OCR: ' + err.message, 6000));
     } catch (e) {
       running = false; $('toggle').textContent = 'Start';
-      $('empty').hidden = false;
+      $('empty').hidden = false; $('app').classList.add('cam');
       $('emptyMsg').textContent = 'The live camera is not available here (blocked or not permitted). You can still read page by page with photos. Open this app on its own HTTPS address to use the live view.';
       chip('Live camera unavailable; use Photo', 6000);
     }
@@ -1011,7 +1131,19 @@
     if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
     video.hidden = true; octx.clearRect(0, 0, ov.width, ov.height);
     $('empty').hidden = false; chip('Paused'); updateLatest();
+    if (photo.hidden) $('app').classList.remove('cam');
   }
+  $('camClose').onclick = () => { if (running) stopCamera(); photo.hidden = true; $('app').classList.remove('cam'); };
+  function setLock(on) {
+    locked = on;
+    if (locked && running) stopCamera();
+    $('lock').innerHTML = locked ? '&#128274;' : '&#128275;'; $('lock').classList.toggle('on', locked); $('lock').setAttribute('aria-pressed', String(locked));
+    $('toggle').disabled = locked; $('photoBtn2').style.opacity = locked ? .45 : '';
+    $('file2').disabled = locked; $('file').disabled = locked;
+    chip(locked ? 'Locked: recognition is off and the text will not change.' : 'Unlocked: you can scan again.', 3500);
+    persist();
+  }
+  $('lock').onclick = () => setLock(!locked);
   $('startBtn').onclick = startCamera;
   $('toggle').onclick = () => (running ? stopCamera() : startCamera());
 
@@ -1019,9 +1151,10 @@
   async function onPhoto(ev) {
     const f = ev.target.files && ev.target.files[0]; ev.target.value = '';
     if (!f) return;
+    if (locked) { chip('Text is locked. Tap the lock to scan again.', 3000); return; }
     running = false; $('toggle').textContent = 'Start';
     if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
-    video.hidden = true; $('empty').hidden = true;
+    video.hidden = true; $('empty').hidden = true; $('app').classList.add('cam');
     try {
       chip('Reading photo\u2026', 1);
       const bmp = await createImageBitmap(f);
@@ -1044,6 +1177,7 @@
       const added = merger.doc.filter(e => e.page == null).length - before;
       note(added ? 'Added ' + added + ' new line' + (added > 1 ? 's' : '') : 'Nothing new: already in your text');
       chip('Photo read \u00b7 ' + added + ' new lines' + (r.known ? ' \u00b7 ' + r.known + ' already known' : ''), 5000);
+      setTimeout(() => { if (!running) { photo.hidden = true; $('app').classList.remove('cam'); } }, 9000);
     } catch (e) {
       merger.need = 3; chip('Could not read photo: ' + (e && e.message ? e.message : e), 6000);
     }
@@ -1052,6 +1186,7 @@
 
   // ---------- boot ----------
   applySettings(); updateTidyUI();
+  if (locked) setLock(true);
   sizeOverlay();
   renderReader();
   if (pos != null) { const el = spans.get(pos); if (el) textPane.scrollTop += el.getBoundingClientRect().top - (textPane.getBoundingClientRect().top + 4); }

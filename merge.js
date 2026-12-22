@@ -221,6 +221,7 @@
       const ref = xs.length >= 4 ? xs[Math.floor(xs.length * 0.3)] : null;
       const rich = geo.length >= 4;
 
+      const gx0 = geo.length ? Math.min(...geo.map(l => l.x0)) : 0, gx1 = geo.length ? Math.max(...geo.map(l => l.x1)) : 1;
       const keep = [];
       for (const l of lines) {
         const text = clean(l.text || '');
@@ -234,7 +235,16 @@
           l, text, n, page: pg, partial, conf: l.conf == null ? 0 : l.conf,
           wh: partial ? null : (l.x1 - l.x0) / fh,
           ind: partial || ref == null ? null : (l.x0 - ref) / fh,
+          hh: partial || !(l.y1 > l.y0) ? null : (l.y1 - l.y0) / fh,                           // height relative to the body text of this frame
+          cen: partial || !(l.x1 > l.x0) || gx1 - gx0 < fh * 6 ? null : ((l.x0 + l.x1) / 2 - (gx0 + gx1) / 2) / (gx1 - gx0),   // 0 = centred
         });
+      }
+      // empty space above/below each line, in line heights (only between lines that were both read whole)
+      for (let i = 0; i < keep.length; i++) {
+        const a = keep[i], pv = keep[i - 1], nx = keep[i + 1];
+        a.gu = pv && !pv.partial && !a.partial && pv.l.y1 != null ? (a.l.y0 - pv.l.y1) / fh : null;
+        a.gd = nx && !nx.partial && !a.partial && nx.l.y0 != null ? (nx.l.y0 - a.l.y1) / fh : null;
+        a.top1 = i === 0 && rich; a.rich = rich;
       }
 
       // a lone number inside the text frame is a page number only as its first or last line
@@ -264,6 +274,13 @@
             this._reading(e, k);
           }
           if (rich && !k.partial && k.ind != null && e.page == null) { e.wh = k.wh; e.ind = k.ind; }
+          if (rich && !k.partial && e.page == null) {
+            if (k.hh != null) e.hh = k.hh;
+            if (k.cen != null) e.cen = k.cen;
+            if (k.gu != null) e.gu = k.gu;
+            if (k.gd != null) e.gd = k.gd;
+            if (k.top1) e.t1 = (e.t1 || 0) + 1; else e.nt = (e.nt || 0) + 1;   // always the topmost line whenever seen = running header
+          }
           e.box = k.l; this.hint = m.i; ent[i] = e; known++;
           if (e.page != null) pages.push(e.page);
           return;
@@ -281,7 +298,7 @@
           if (!k.partial) this._variant(p, k, pm.rel === 'full' ? 2 : 1);
           p.l = k.l;
         } else {
-          p = { text: k.text, n: k.n, page: k.page, edge: k.edge, conf: k.conf, votes: 1, last: this.frame, l: k.l, wh: k.wh, ind: k.ind, vars: new Map() };
+          p = { text: k.text, n: k.n, page: k.page, edge: k.edge, conf: k.conf, votes: 1, last: this.frame, l: k.l, wh: k.wh, ind: k.ind, hh: k.hh, cen: k.cen, gu: k.gu, gd: k.gd, t1: k.top1 ? 1 : 0, nt: k.top1 || !k.rich ? 0 : 1, vars: new Map() };
           if (!k.partial) this._variant(p, k, 1);
           this.pending.push(p);
         }
@@ -295,7 +312,10 @@
         let at = -1;
         for (let j = i - 1; j >= 0 && at < 0; j--) if (ent[j]) at = this.doc.indexOf(ent[j]) + 1;
         for (let j = i + 1; j < keep.length && at < 0; j++) if (ent[j]) at = this.doc.indexOf(ent[j]);
-        if (at < 0) at = this.doc.length;
+        if (at < 0) {
+          const mi = opts.edgeMarker ? this.doc.findIndex(e2 => e2.page === opts.edgeMarker.page && (e2.edge || 'bottom') === opts.edgeMarker.edge) : -1;
+          at = mi >= 0 ? (opts.edgeMarker.edge === 'top' ? mi + 1 : mi) : this.doc.length;   // above a footer number, below a header number
+        }
         // duplicate guard: a slightly different reading of a line that sits right here already
         let dup = null;
         for (let j = Math.max(0, at - 6); j < Math.min(this.doc.length, at + 6) && !dup; j++) {
@@ -308,7 +328,7 @@
         if (dup) { dup.box = k.l; ent[i] = dup; dupes++; known++; return; }
         const e = {
           id: this.nextId++, text: p.text, n: p.n, conf: p.conf, page: p.page, edge: p.edge,
-          wh: p.wh, ind: p.ind, box: k.l,
+          wh: p.wh, ind: p.ind, hh: p.hh, cen: p.cen, gu: p.gu, gd: p.gd, t1: p.t1, nt: p.nt, box: k.l,
         };
         this.doc.splice(at, 0, e);
         ent[i] = e; added.push(e);
@@ -377,8 +397,33 @@
    * paragraphs, hyphenated words are repaired, and breaks come from line length,
    * indent and sentence endings measured scale-free (in line heights).
    */
+  const digitless = t => norm(t).replace(/\d+/g, '').replace(/\s+/g, ' ').trim();
+  /** Set of entry ids that are running headers: always the topmost line when seen, short, with a gap below; or repeating such lines. */
+  function runningHeaders(doc) {
+    const cand = doc.filter(e => e.page == null && e.t1 > 0 && !(e.nt > 1) && e.text.length <= 70);
+    const out = new Set();
+    const whs = doc.filter(e => e.page == null && e.wh != null && isFinite(e.wh)).map(e => e.wh), W = whs.length >= 4 ? pct(whs, 0.8) : null;
+    const shortLine = e => !W || e.wh == null || e.wh < 0.75 * W;                 // a header is shorter than a full text line
+    for (const e of cand) if (!(e.nt > 0) && !(e.hh >= 1.3) && e.gd != null && e.gd >= 1.4 && shortLine(e)) out.add(e.id);
+    for (let i = 0; i < cand.length; i++) for (let j = i + 1; j < cand.length; j++) {
+      const a = cand[i], b = cand[j];
+      if (sim(digitless(a.text), digitless(b.text)) >= 0.88 && digitless(a.text).length >= 3 && shortLine(a) && shortLine(b)) { out.add(a.id); out.add(b.id); }
+    }
+    return out;
+  }
+  function isHeading(e) {
+    const t = e.text.trim(); if (t.length < 2 || t.length > 90) return false;
+    const letters = t.replace(/[^\p{L}]/gu, ''), upper = letters.replace(/[^\p{Lu}]/gu, '');
+    const caps = letters.length >= 3 && upper.length / letters.length >= 0.85;
+    if (e.hh != null && e.hh >= 1.3) return true;                                                  // taller type than the body
+    const spaced = e.gu != null && e.gd != null && e.gu >= 1.2 && e.gd >= 1.2;                       // alone on its own space
+    if (spaced && t.length <= 60 && !/[.,;:]$/.test(t) && ((e.cen != null && Math.abs(e.cen) <= 0.1) || caps)) return true;
+    return false;
+  }
+
   function reflow(doc) {
     const out = [];
+    const hdrs = runningHeaders(doc);
     const textE = doc.filter(e => e.page == null);
     const whs = textE.map(e => e.wh).filter(v => v != null && isFinite(v));
     const W = whs.length >= 5 ? pct(whs, 0.8) : null;
@@ -390,6 +435,13 @@
       if (e.page != null) { out.push({ page: e.page, id: e.id, edge: e.edge || 'bottom' }); cur = null; prev = null; continue; }
       const text = e.text.trim();
       if (!text) continue;
+      if (hdrs.has(e.id)) { out.push({ run: true, id: e.id, text }); cur = null; prev = null; continue; }
+      if (isHeading(e)) {
+        const last = out[out.length - 1];
+        if (last && last.head && last.lastId === prev_id(doc, e)) { last.segs.push({ id: e.id, text, glue: false }); last.lastId = e.id; }
+        else out.push({ head: true, segs: [{ id: e.id, text, glue: false }], lastId: e.id });
+        cur = null; prev = null; continue;
+      }
       let brk = !cur;
       if (!brk) {
         const ended = /[.!?\u2026:;\u00bb"\u201d')\]]\s*$/.test(prev.text);
@@ -418,15 +470,17 @@
       if (b.page == null) continue;
       if (b.edge === 'top') {
         const nx = out[i + 1];
-        if (nx && nx.segs && nx.startsPage == null) nx.startsPage = b.page;
+        if (nx && nx.segs && !nx.head && nx.startsPage == null) nx.startsPage = b.page;
       } else {
-        const first = out.slice(lastM + 1, i).find(x => x.segs);
+        const first = out.slice(lastM + 1, i).find(x => x.segs && !x.head);
         if (first && first.startsPage == null) first.startsPage = b.page;
       }
       lastM = i;
     }
     return out;
   }
+
+  function prev_id(doc, e) { const i = doc.indexOf(e); return i > 0 ? doc[i - 1].id : null; }
 
   /** Page of the text line at doc[i]: {page, how: 'end'|'start'|'after'|'before'} or null (after/before = inferred). */
   function pageAt(doc, i) {
@@ -452,7 +506,7 @@
     return (h >>> 0).toString(36) + '.' + s.length.toString(36);
   }
 
-  const api = { clean, norm, lev, sim, pageNumber, score, Merger, reflow, pageAt, paraText, hash };
+  const api = { runningHeaders, isHeading, clean, norm, lev, sim, pageNumber, score, Merger, reflow, pageAt, paraText, hash };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.RL = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
