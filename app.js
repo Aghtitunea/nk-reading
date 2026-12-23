@@ -1229,6 +1229,19 @@
     $('empty').hidden = false; chip('Paused'); updateLatest();
     if (photo.hidden) $('app').classList.remove('cam');
   }
+  // layout while the camera pane is open: 'split' | 'cam' (camera covers the text) | 'text' (text covers the camera, which keeps reading)
+  function applyLayout() {
+    const L = S.layout === 'cam' || S.layout === 'text' ? S.layout : 'split';
+    $('app').classList.toggle('fullcam', L === 'cam'); $('app').classList.toggle('fulltext', L === 'text');
+    $('camFull').setAttribute('aria-pressed', String(L === 'cam')); $('camFull').innerHTML = L === 'cam' ? '&#10531;' : '&#10530;';
+    $('camFull').setAttribute('aria-label', L === 'cam' ? 'Show the text again' : 'Camera full size');
+    $('textFull').setAttribute('aria-pressed', String(L === 'text')); $('textFull').innerHTML = L === 'text' ? '&#10531;' : '&#10530;';
+    $('textFull').setAttribute('aria-label', L === 'text' ? 'Show the camera again' : 'Text full size');
+    sizeOverlay();
+  }
+  const setLayout = L => { S.layout = (S.layout === L ? 'split' : L); applySettings(); applyLayout(); };
+  $('camFull').onclick = () => setLayout('cam');
+  $('textFull').onclick = () => setLayout('text');
   $('camClose').onclick = () => { if (running) stopCamera(); photo.hidden = true; $('app').classList.remove('cam'); };
   function setLock(on) {
     locked = on;
@@ -1444,7 +1457,7 @@
   // ---------- boot ----------
   applySettings(); updateTidyUI();
   if (locked) setLock(true);
-  applyMode();
+  applyMode(); applyLayout();
   renderReader();
   if (pos != null) { const el = spans.get(pos); if (el) textPane.scrollTop += el.getBoundingClientRect().top - (textPane.getBoundingClientRect().top + 4); }
   if (merger.doc.length) chip('Saved text: ' + merger.doc.filter(e => e.page == null).length + ' lines. Show the page to continue.');

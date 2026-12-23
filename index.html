@@ -155,6 +155,23 @@
   #dlg input[type=number]{width:7em;min-height:44px;border:1px solid var(--rule);border-radius:8px;padding:0 10px;font:16px system-ui,sans-serif}
   #dlg label.opt{display:flex;gap:8px;align-items:flex-start;margin:8px 0;font-size:14px}
   #dlg .small{margin:6px 0}
+  #app{position:relative}
+  /* full-size layouts while the camera pane is open: camera over the text, or text over the camera (which keeps reading, out of sight) */
+  #app.cam.fullcam{grid-template-rows:minmax(0,1fr) 0 auto auto}
+  #app.cam.fullcam #rbox{overflow:hidden;visibility:hidden}
+  #app.cam.fullcam #player,#app.cam.fullcam #pmenu{visibility:visible}
+  #app.cam.fulltext{grid-template-rows:0 minmax(0,1fr) auto auto}
+  #app.cam.fulltext #cam{grid-row:auto;position:absolute;left:0;top:0;width:100%;height:34dvh;visibility:hidden;pointer-events:none}
+  #app.cam.still.fulltext #cam{height:56dvh}
+  @media (orientation:landscape) and (min-width:700px){
+    #app.cam.fullcam{grid-template-columns:1fr 0;grid-template-rows:minmax(0,1fr) auto auto}
+    #app.cam.fulltext{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr) auto auto}
+    #app.cam.fulltext #rbox{grid-column:1 / -1;grid-row:1}
+    #app.cam.fulltext #cam{width:50%;height:80dvh}
+  }
+  #camFull{position:absolute;top:6px;right:46px;min-height:34px;min-width:34px;padding:0;border-radius:999px;background:rgba(255,255,255,.9)}
+  #app:not(.cam) #textFull{display:none}
+  #textFull{min-height:24px;min-width:28px;padding:0 6px;font-size:13px;border-radius:8px;flex:none}
   .key i{display:inline-block;width:12px;height:12px;border-radius:2px;vertical-align:-1px;margin-right:4px}
 </style>
 </head>
@@ -172,6 +189,7 @@
       </div>
     </div>
     <div id="modeSeg" class="seg" role="group" aria-label="Capture mode"><button type="button" data-m="live" class="on" title="Continuous reading while you move along the text">Live</button><button type="button" data-m="page" title="One whole page per shot">Page</button><button type="button" data-m="spread" title="Two facing pages in one shot">Spread</button></div>
+    <button class="btn" id="camFull" type="button" aria-label="Camera full size" aria-pressed="false">&#10530;</button>
     <button class="btn" id="camClose" type="button" aria-label="Close camera view">&times;</button>
     <button class="btn" id="undoScan" type="button" aria-label="Undo the last scan" hidden>&#8630; Undo</button>
     <button id="shutter" type="button" aria-label="Capture"></button>
@@ -181,7 +199,7 @@
     <div id="chip" role="status" aria-live="polite">Ready</div>
   </section>
   <section id="rbox" aria-label="Reflowed text">
-    <div id="meta" role="status"><span id="metaPage">No page number seen</span><span id="metaMsg"></span><div class="seg" id="trSeg" hidden role="group" aria-label="Original or translation"><button id="trO" class="on" type="button">Original</button><button id="trT" type="button">Translation</button></div></div>
+    <div id="meta" role="status"><span id="metaPage">No page number seen</span><span id="metaMsg"></span><div class="seg" id="trSeg" hidden role="group" aria-label="Original or translation"><button id="trO" class="on" type="button">Original</button><button id="trT" type="button">Translation</button></div><button class="btn" id="textFull" type="button" aria-label="Text full size" aria-pressed="false">&#10530;</button></div>
     <div id="text"><div id="reader"></div></div>
     <div id="pmenu" hidden role="menu"><button class="btn primary" id="pmRead" type="button">&#9654; Read</button><button class="btn" id="pmMark" type="button">&#9873; Bookmark</button><button class="btn" id="pmPage" type="button"># Page no.</button><button class="btn" id="pmHead" type="button">H Heading</button><button class="btn" id="pmRun" type="button" title="Running header: repeated line at the top of pages, not part of the text">Header</button><button class="btn" id="pmBody" type="button" hidden>Make it text</button><button class="btn" id="pmEdit" type="button">&#9998; Edit</button><button class="btn" id="pmSplit" type="button">&#8615; Split here</button><button class="btn" id="pmJoin" type="button">&#8613; Join up</button><button class="btn" id="pmDel" type="button">&#128465; Delete</button></div>
     <div id="player" hidden role="group" aria-label="Read aloud controls">
