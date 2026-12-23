@@ -19,7 +19,7 @@
   };
 
   // ---------- settings ----------
-  const S = Object.assign({ size: 22, lh: 1.6, spacing: 'wide', bg: '#ffffff', font: 'dys', lang: 'ces', follow: false, rate: 1, tidy: true, autoTidy: true, trLang: 'eng', cvoice: 'buttery', engine: 'claude' },
+  const S = Object.assign({ size: 22, lh: 1.6, spacing: 'wide', bg: '#ffffff', font: 'dys', lang: 'ces', follow: false, rate: 1, tidy: true, autoTidy: true, trLang: 'eng', cvoice: 'buttery', engine: 'claude', mode: 'live', auto: false, filter: true },
     store.get('rl.settings', {}));
   const SPACING = { normal: ['0em', '0em'], wide: ['.06em', '.12em'], xwide: ['.12em', '.22em'] };
   const FONTS = {
@@ -38,6 +38,7 @@
     $('lang').value = S.lang; $('font').value = S.font; $('spacing').value = S.spacing;
     $('lh').value = S.lh; $('bg').value = S.bg; $('size').value = S.size;
     $('trLang').value = S.trLang; $('cvoice').value = S.cvoice; $('engine').value = S.engine;
+    $('docFilter').checked = S.filter !== false;
     $('follow').checked = !!S.follow; $('autoTidy').checked = S.autoTidy !== false; $('rate').value = S.rate; $('tidyOn').checked = !!S.tidy;
     store.set('rl.settings', S);
   }
@@ -46,7 +47,7 @@
   const uuid = () => (self.crypto && crypto.randomUUID ? crypto.randomUUID()
     : 'xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx'.replace(/x/g, () => ((Math.random() * 16) | 0).toString(16)));
   const saved = store.get('rl.book', { doc: [], manual: null, marks: null, pos: null });
-  const merger = new RL.Merger({ doc: saved.doc, need: 3 });
+  const merger = new RL.Merger({ doc: saved.doc, need: 3, ban: Array.isArray(saved.ban) ? saved.ban : [] });
   let marks = Array.isArray(saved.marks) ? saved.marks.slice() : (saved.manual != null ? [saved.manual] : []);   // bookmarked line ids
   let pos = saved.pos || null;                                  // line at the top of the reader when it was last scrolled
   const meta = Object.assign({ title: '', author: '', uid: '' }, store.get('rl.meta', {}));
@@ -58,7 +59,7 @@
   const tidyMap = store.get('rl.tidy', {});
   const trMap = store.get('rl.trans', {});            // hash(source text) + ':' + language -> translation
   let trMode = 'orig';                                // 'orig' | 'tr'
-  const slim = e => ({ id: e.id, text: e.text, n: e.n, conf: e.conf, wh: e.wh, ind: e.ind, page: e.page, edge: e.edge, hh: e.hh, cen: e.cen, gu: e.gu, gd: e.gd, t1: e.t1, nt: e.nt });
+  const slim = e => ({ id: e.id, text: e.text, n: e.n, conf: e.conf, wh: e.wh, ind: e.ind, page: e.page, edge: e.edge, hh: e.hh, cen: e.cen, gu: e.gu, gd: e.gd, t1: e.t1, nt: e.nt, man: e.man, role: e.role, brk: e.brk });
   let locked = !!saved.locked;                       // recognition off: the text stays exactly as it is
   let coverUrl = store.get('rl.cover', '');           // data: URL of the cropped cover (2:3)
   let saveTimer = 0;
@@ -67,7 +68,7 @@
     saveTimer = setTimeout(() => {
       store.set('rl.book', {
         doc: merger.doc.map(slim),
-        marks, pos, locked,
+        marks, pos, locked, ban: merger.ban,
       });
     }, 600);
   }
@@ -101,18 +102,18 @@
     spans.clear(); lineEls = []; paraEls = [];
     if (!blocks.length) {
       const h = document.createElement('p'); h.id = 'hint';
-      h.textContent = 'Your text will appear here as the page is read. Tap a line to set a bookmark.';
+      h.textContent = 'Your text will appear here as the page is read. Tap a line for its menu: read from here, bookmark, page number, heading, edit.';
       const s = document.createElement('p'); s.id = 'sample'; s.textContent = LANGS[S.lang].sample;
       const l = document.createElement('p'); l.id = 'sampleLabel'; l.textContent = 'Sample text, so you can see your settings.';
       frag.append(h, s, l);
     }
     for (const b of blocks) {
       if (b.run) {                                   // a running header is not part of the text: shown small and quiet, never read or exported
-        const d = document.createElement('div'); d.className = 'rh'; d.textContent = b.text; d.setAttribute('role', 'note');
+        const d = document.createElement('div'); d.className = 'rh'; d.dataset.id = b.id; d.textContent = b.text; d.setAttribute('role', 'note');
         frag.appendChild(d); continue;
       }
       if (b.page != null) {
-        const d = document.createElement('div'); d.className = 'pg';
+        const d = document.createElement('div'); d.className = 'pg'; d.dataset.id = b.id;
         d.textContent = b.edge === 'top' ? 'page ' + b.page : 'end of page ' + b.page;
         d.setAttribute('role', 'separator'); d.setAttribute('aria-label', 'Page ' + b.page);
         frag.appendChild(d); continue;
@@ -157,7 +158,7 @@
   }
   function scrollToId(id) { const el = spans.get(id); if (el) scrollToEl(el, 0.3); }
 
-  // Tap a paragraph: a small menu offers "Read from here" and "Bookmark" (a tap must not do anything surprising by itself).
+  // ---------- tap menu: read, bookmark, page number, heading, edit ... ----------
   let menuFor = null;
   const hideMenu = () => { $('pmenu').hidden = true; menuFor = null; };
   function toggleMark(group) {
@@ -166,21 +167,100 @@
     if (!had.length) marks.push(group[0]);
     markLines(); persist(); chip(had.length ? 'Bookmark removed' : 'Bookmark added \u00b7 see \u2691 in the bar', 1800);
   }
+  const lineText = id => { const e = merger.doc[docIndex(id)]; return e ? e.text : ''; };
+  /** A small dialog near the top of the screen (a keyboard cannot cover it). */
+  function dialog(title, body, o) {
+    $('dlgTitle').textContent = title;
+    const b = $('dlgBody'); b.replaceChildren(body);
+    $('dlgOk').textContent = o.ok || 'Save'; $('dlgOk').hidden = !o.onOk; $('dlgOk').classList.toggle('danger', !!o.danger);
+    $('dlgAlt').hidden = !o.alt; $('dlgAlt').textContent = o.alt || '';
+    const close = () => { $('dlg').hidden = true; };
+    $('dlgOk').onclick = () => { if (o.onOk() !== false) close(); };
+    $('dlgAlt').onclick = () => { if (o.onAlt && o.onAlt() !== false) close(); };
+    $('dlgNo').onclick = close; $('dlg').onclick = ev => { if (ev.target === $('dlg')) close(); };
+    $('dlg').hidden = false;
+    const f = b.querySelector('textarea,input'); if (f) setTimeout(() => f.focus(), 50);
+  }
+  const mk = (tag, props, kids) => { const n = document.createElement(tag); Object.assign(n, props || {}); (kids || []).forEach(k => n.append(k)); return n; };
+  const after = () => { renderReader(); persist(); };
+
   reader.addEventListener('click', e => {
-    const s = e.target.closest('.l'); if (!s) { hideMenu(); return; }
-    const id = Number(s.dataset.id);
-    const owner = lineEls.find(L => L.el === s);               // a tidied or translated paragraph is one tappable unit
-    const pi = paraEls.findIndex(P => P.ids.includes(id));
+    const s = e.target.closest('.l, .rh, .pg'); if (!s) { hideMenu(); return; }
     if (menuFor && menuFor.el === s) { hideMenu(); return; }
-    menuFor = { el: s, group: owner ? owner.ids : [id], para: pi };
+    const id = Number(s.dataset.id);
+    let f;
+    if (s.classList.contains('pg')) f = { el: s, kind: 'pg', id, group: [id], para: -1 };
+    else if (s.classList.contains('rh')) f = { el: s, kind: 'run', id, group: [id], para: -1 };
+    else {
+      const owner = lineEls.find(L => L.el === s);               // a tidied or translated paragraph is one tappable unit
+      const pi = paraEls.findIndex(P => P.ids.includes(id)), P = paraEls[pi];
+      const group = owner ? owner.ids : [id];
+      f = { el: s, kind: 'para', id, group, para: pi, ids: P ? P.ids : group, head: !!(P && P.head), first: !!(P && P.ids[0] === group[0]),
+        joinable: !!(P && pi > 0 && !P.head && !paraEls[pi - 1].head && P.el.previousElementSibling === paraEls[pi - 1].el), whole: group.length === (P ? P.ids.length : 1) };
+    }
+    menuFor = f;
+    const show = (bid, on) => { $(bid).hidden = !on; };
+    const para = f.kind === 'para';
+    show('pmRead', para); show('pmMark', para); show('pmPage', para); show('pmHead', para); show('pmRun', para || false);
+    show('pmBody', f.kind === 'run'); show('pmEdit', para || f.kind === 'run'); show('pmDel', true);
+    show('pmSplit', para && !f.head && !f.first && !f.whole); show('pmJoin', para && f.first && f.joinable);
+    $('pmDel').textContent = f.kind === 'pg' ? '\u2715 Remove marker' : '\uD83D\uDDD1 Delete';
+    if (f.kind === 'pg') { show('pmEdit', true); $('pmEdit').textContent = '# Change number'; } else $('pmEdit').textContent = '\u270E Edit';
+    $('pmHead').textContent = f.head ? 'Not heading' : 'H Heading';
+    $('pmMark').textContent = para && f.group.some(i => marks.includes(i)) ? '\u2715 Remove bookmark' : '\u2691 Bookmark';
     const m = $('pmenu'); m.hidden = false;
     const rb = $('rbox').getBoundingClientRect(), r = s.getBoundingClientRect(), mw = m.offsetWidth, mh = m.offsetHeight;
     let top = r.bottom - rb.top + 4; if (top + mh > rb.height - 6) top = Math.max(30, r.top - rb.top - mh - 4);
     m.style.top = top + 'px'; m.style.left = Math.max(6, Math.min(rb.width - mw - 6, r.left - rb.left)) + 'px';
-    $('pmMark').textContent = (menuFor.group.some(i => marks.includes(i)) ? '\u2715 Remove bookmark' : '\u2691 Bookmark');
   });
-  $('pmRead').onclick = () => { const f = menuFor; hideMenu(); if (f && f.para >= 0) startReading(f.para); };
-  $('pmMark').onclick = () => { const f = menuFor; hideMenu(); if (f) toggleMark(f.group); };
+  const act = fn => () => { const f = menuFor; hideMenu(); if (f) fn(f); };
+  $('pmRead').onclick = act(f => { if (f.para >= 0) startReading(f.para); });
+  $('pmMark').onclick = act(f => toggleMark(f.group));
+  $('pmHead').onclick = act(f => {
+    merger.setRole(f.ids, f.head ? 'body' : 'head');
+    if (f.head) { const i = docIndex(f.ids[f.ids.length - 1]) + 1, nx = merger.doc[i]; if (nx && nx.page == null && !nx.brk) merger.setBreak(nx.id, 'split'); }   // a former heading stays a paragraph of its own
+    after(); chip(f.head ? 'Now ordinary text' : 'Marked as a heading', 1800);
+  });
+  $('pmRun').onclick = act(f => { merger.setRole(f.ids, 'run'); after(); chip('Marked as a running header: it is no longer part of the text', 2500); });
+  $('pmBody').onclick = act(f => { merger.setRole([f.id], 'body'); after(); chip('Now ordinary text', 1800); });
+  $('pmSplit').onclick = act(f => { merger.setBreak(f.id, 'split'); after(); chip('New paragraph starts here', 1800); });
+  $('pmJoin').onclick = act(f => { merger.setBreak(f.group[0], 'join'); after(); chip('Joined with the paragraph above', 1800); });
+  $('pmEdit').onclick = act(f => {
+    if (f.kind === 'pg') return pageDialog(f);
+    const ids = f.kind === 'run' ? [f.id] : f.ids;
+    const ta = mk('textarea', { value: ids.map(lineText).join('\n'), spellcheck: false });
+    dialog('Edit the text', mk('div', {}, [ta, mk('p', { className: 'small', textContent: 'One line per row, as it stands in the book. A corrected line is never overwritten by later scans.' })]), {
+      onOk: () => { const t = ta.value.split('\n'); if (!t.some(x => x.trim())) return false; merger.editLines(ids, t); after(); chip('Text corrected', 1800); },
+    });
+  });
+  $('pmDel').onclick = act(f => {
+    if (f.kind === 'pg') { merger.removeIds([f.id], false); after(); chip('Page marker removed', 1800); return; }
+    const ids = f.kind === 'run' ? [f.id] : f.ids;
+    dialog('Delete this ' + (f.kind === 'run' ? 'line' : 'paragraph') + '?', mk('p', { textContent: ids.map(lineText).join(' ').slice(0, 160) + (ids.map(lineText).join(' ').length > 160 ? '\u2026' : '') }), {
+      ok: 'Delete', danger: true,
+      onOk: () => { marks = marks.filter(i => !ids.includes(i)); merger.removeIds(ids); after(); chip('Deleted. Scans will not bring it back.', 2500); },
+    });
+  });
+  function pageDialog(f) {
+    const ex = f.kind === 'pg' ? merger.doc[docIndex(f.id)] : null;
+    const guess = ex ? ex.page : (() => { const r = RL.pageAt(merger.doc, docIndex(f.ids[0])); return r ? r.page : (lastPage != null ? lastPage + 1 : ''); })();
+    const num = mk('input', { type: 'number', min: 1, max: 9999, value: guess, inputMode: 'numeric' });
+    const rb = mk('input', { type: 'radio', name: 'pgedge', value: 'bottom', checked: true }), rt = mk('input', { type: 'radio', name: 'pgedge', value: 'top' });
+    const body = mk('div', {}, [mk('label', { className: 'fld' }, [mk('span', { textContent: 'Page number' }), num])]);
+    if (!ex) body.append(
+      mk('label', { className: 'opt' }, [rb, mk('span', { textContent: 'This paragraph is the last one on that page (number at the bottom)' })]),
+      mk('label', { className: 'opt' }, [rt, mk('span', { textContent: 'This paragraph is the first one on that page (number at the top)' })]));
+    dialog(ex ? 'Change page number' : 'Page number here', body, {
+      onOk: () => {
+        const n = Number(num.value); if (!(n > 0 && n < 10000)) { num.focus(); return false; }
+        if (ex) merger.renumberPage(ex.id, n);
+        else merger.putPage(n, rt.checked ? 'top' : 'bottom', rt.checked ? f.ids[0] : f.ids[f.ids.length - 1]);
+        lastPage = n; after(); chip('Page ' + n + ' set', 1800);
+      },
+      alt: ex ? 'Remove marker' : '', onAlt: () => { merger.removeIds([ex.id], false); after(); },
+    });
+  }
+  $('pmPage').onclick = act(f => pageDialog(f));
   ['touchstart', 'wheel', 'pointerdown', 'keydown'].forEach(ev =>
     textPane.addEventListener(ev, () => { lastUserTouch = Date.now(); }, { passive: true }));
   let posTimer = 0;
@@ -255,6 +335,7 @@
   $('spacing').onchange = e => { S.spacing = e.target.value; applySettings(); };
   $('lh').oninput = e => { S.lh = Number(e.target.value); applySettings(); };
   $('bg').onchange = e => { S.bg = e.target.value; applySettings(); };
+  $('docFilter').onchange = e => { S.filter = e.target.checked; applySettings(); };
   $('follow').onchange = e => { S.follow = e.target.checked; applySettings(); };
   $('rate').oninput = e => { S.rate = Number(e.target.value); applySettings(); };
   $('cvoice').onchange = e => { S.cvoice = e.target.value; applySettings(); };
@@ -346,7 +427,7 @@
     const tidy = {};
     RL.reflow(merger.doc).filter(b => b.segs).forEach(b => { const h = RL.hash(RL.paraText(b)); if (tidyMap[h]) tidy[h] = tidyMap[h]; });
     return { title: meta.title, author: meta.author, lang: S.lang, uid: meta.uid, marks: liveMarks(), pos: pos != null && docIndex(pos) >= 0 ? pos : null, tidy,
-      doc: merger.doc.map(slim) };
+      doc: merger.doc.map(slim), ban: merger.ban.slice(-100) };
   }
   function makeEpub() {
     const st = bookState();
@@ -407,7 +488,7 @@
   function applyBook(st) {
     stopReading();
     merger.doc = st.doc.filter(e => e && Number.isFinite(e.id) && typeof e.text === 'string');
-    merger.pending.length = 0; merger.lastVisible = []; merger.pageVotes.clear(); merger.hint = 0;
+    merger.pending.length = 0; merger.lastVisible = []; merger.pageVotes.clear(); merger.hint = 0; merger.ban = Array.isArray(st.ban) ? st.ban : [];
     merger.nextId = merger.doc.reduce((m, e) => Math.max(m, e.id + 1), 1);
     marks = (st.marks || []).filter(id => docIndex(id) >= 0); pos = st.pos != null && docIndex(st.pos) >= 0 ? st.pos : null;
     meta.title = st.title || ''; meta.author = st.author || ''; meta.uid = st.uid || uuid(); saveMeta();
@@ -968,16 +1049,30 @@
     drawIdle();
   }
   if (window.ResizeObserver) new ResizeObserver(sizeOverlay).observe($('cam')); else window.addEventListener('resize', sizeOverlay);
-  function guideRect() { return { x: ov.width * FR.x, y: ov.height * FR.y, w: ov.width * (1 - 2 * FR.x), h: ov.height * (1 - 2 * FR.y) }; }
+  const AR = { page: 0.70, spread: 1.42 };           // width / height of the capture frame in the still modes
+  function guideRect() {
+    const W = ov.width, H = ov.height;
+    if (S.mode === 'live' || !AR[S.mode]) return { x: W * FR.x, y: H * FR.y, w: W * (1 - 2 * FR.x), h: H * (1 - 2 * FR.y) };
+    const ar = AR[S.mode], m = 0.04;
+    let w = W * (1 - 2 * m), h = w / ar;
+    if (h > H * (1 - 2 * m)) { h = H * (1 - 2 * m); w = h * ar; }
+    return { x: (W - w) / 2, y: (H - h) / 2, w, h };
+  }
   function drawGuide() {
     const d = window.devicePixelRatio || 1, W = ov.width, H = ov.height, g = guideRect();
     octx.fillStyle = 'rgba(0,0,0,.32)';
     octx.beginPath(); octx.rect(0, 0, W, H); octx.rect(g.x, g.y, g.w, g.h); octx.fill('evenodd');
     octx.strokeStyle = 'rgba(255,255,255,.95)'; octx.lineWidth = 3 * d; octx.lineCap = 'round';
     octx.save(); octx.setLineDash([6 * d, 5 * d]); octx.strokeStyle = 'rgba(255,255,255,.55)'; octx.lineWidth = 1.5 * d;
-    octx.strokeRect(2 * d, 2 * d, W - 4 * d, H * STRIP); octx.strokeRect(2 * d, H * (1 - STRIP), W - 4 * d, H * STRIP - 2 * d);
-    octx.fillStyle = 'rgba(255,255,255,.85)'; octx.font = (11 * d) + 'px system-ui,sans-serif';
-    octx.fillText('page no.', 8 * d, 16 * d); octx.fillText('page no.', 8 * d, H - 8 * d);
+    if (S.mode === 'live') {
+      octx.strokeRect(2 * d, 2 * d, W - 4 * d, H * STRIP); octx.strokeRect(2 * d, H * (1 - STRIP), W - 4 * d, H * STRIP - 2 * d);
+      octx.fillStyle = 'rgba(255,255,255,.85)'; octx.font = (11 * d) + 'px system-ui,sans-serif';
+      octx.fillText('page no.', 8 * d, 16 * d); octx.fillText('page no.', 8 * d, H - 8 * d);
+    } else if (S.mode === 'spread') {
+      octx.beginPath(); octx.moveTo(g.x + g.w / 2, g.y); octx.lineTo(g.x + g.w / 2, g.y + g.h); octx.stroke();
+      octx.fillStyle = 'rgba(255,255,255,.85)'; octx.font = (11 * d) + 'px system-ui,sans-serif';
+      octx.fillText('fold', g.x + g.w / 2 + 4 * d, g.y + 14 * d);
+    }
     octx.restore();
     const c = 24 * d;
     [[g.x, g.y, 1, 1], [g.x + g.w, g.y, -1, 1], [g.x, g.y + g.h, 1, -1], [g.x + g.w, g.y + g.h, -1, -1]].forEach(([x, y, sx, sy]) => {
@@ -992,6 +1087,7 @@
   function drawOverlay(r, v) {
     const d = window.devicePixelRatio || 1;
     octx.clearRect(0, 0, ov.width, ov.height);
+    if (v.kind === 'still') { if (running) drawGuide(); return; }
     if (v.kind === 'live') drawGuide();
     const box = (b, col, dash, thick) => {
       octx.strokeStyle = col; octx.lineWidth = (thick ? 2.5 : 1.8) * d; octx.setLineDash(dash ? [5 * d, 4 * d] : []);
@@ -1075,13 +1171,13 @@
   /** Where the visible camera view and the scan frame sit inside the raw video frame. */
   function liveGeom(vw, vh) {
     const W = ov.width, H = ov.height, s = Math.max(W / vw, H / vh);
-    const visW = W / s, visH = H / s, vx = (vw - visW) / 2, vy = (vh - visH) / 2;
-    const mx = visW * FR.x, my = visH * FR.y;
-    return { s, ox: -vx * s, oy: -vy * s, vis: { x: vx, y: vy, w: visW, h: visH }, crop: { x: vx + mx, y: vy + my, w: visW - 2 * mx, h: visH - 2 * my } };
+    const visW = W / s, visH = H / s, vx = (vw - visW) / 2, vy = (vh - visH) / 2, gr = guideRect();
+    return { s, ox: -vx * s, oy: -vy * s, vis: { x: vx, y: vy, w: visW, h: visH }, crop: { x: vx + gr.x / s, y: vy + gr.y / s, w: gr.w / s, h: gr.h / s } };
   }
 
-  async function tick() {
-    if (!running) return;
+  let loopGen = 0;
+  async function tick(gen) {
+    if (!running || gen !== loopGen || S.mode !== 'live') return;
     try {
       const vw = video.videoWidth, vh = video.videoHeight;
       if (vw && ov.width && !sheetOpen() && !bookOpenNow()) {
@@ -1104,7 +1200,7 @@
         }
       }
     } catch (e) { chip('OCR problem: ' + (e && e.message ? e.message : e), 4000); }
-    setTimeout(tick, 120);
+    setTimeout(() => tick(gen), 120);
   }
 
   async function startCamera() {
@@ -1112,13 +1208,13 @@
     $('app').classList.add('cam'); $('empty').hidden = true;
     photo.hidden = true;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: S.mode === 'live' ? 1920 : 3840 }, height: { ideal: S.mode === 'live' ? 1080 : 2160 } }, audio: false });
       try { await stream.getVideoTracks()[0].applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) { /* not supported */ }
       video.srcObject = stream; video.hidden = false; await video.play();
       running = true; $('toggle').textContent = 'Pause';
-      sizeOverlay();
-      chip('Only text inside the bright frame is read', 3500);
-      ensureWorker().then(() => tick()).catch(err => chip('Could not load OCR: ' + err.message, 6000));
+      applyMode(); torchInit();
+      chip(S.mode === 'live' ? 'Only text inside the bright frame is read' : 'Fit the ' + (S.mode === 'spread' ? 'two pages' : 'page') + ' into the frame, then tap the shutter', 4000);
+      ensureWorker().then(() => startLoop()).catch(err => chip('Could not load OCR: ' + err.message, 6000));
     } catch (e) {
       running = false; $('toggle').textContent = 'Start';
       $('empty').hidden = false; $('app').classList.add('cam');
@@ -1127,7 +1223,7 @@
     }
   }
   function stopCamera() {
-    running = false; $('toggle').textContent = 'Start';
+    running = false; loopGen++; $('shutter').disabled = true; $('toggle').textContent = 'Start';
     if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
     video.hidden = true; octx.clearRect(0, 0, ov.width, ov.height);
     $('empty').hidden = false; chip('Paused'); updateLatest();
@@ -1147,36 +1243,197 @@
   $('startBtn').onclick = startCamera;
   $('toggle').onclick = () => (running ? stopCamera() : startCamera());
 
+
+  // ---------- capture modes: Live (continuous), Page (one shot per page), Spread (one shot, two pages) ----------
+  function startLoop() { const g = ++loopGen; if (S.mode === 'live') tick(g); else stillLoop(g); }
+  function applyMode() {
+    const still = S.mode !== 'live';
+    document.querySelectorAll('#modeSeg button').forEach(b => { b.classList.toggle('on', b.dataset.m === S.mode); b.setAttribute('aria-pressed', String(b.dataset.m === S.mode)); });
+    $('app').classList.toggle('still', still);
+    $('autoBtn').setAttribute('aria-pressed', String(!!S.auto)); $('autoBtn').textContent = S.auto ? 'Auto \u2713' : 'Auto';
+    $('shutter').disabled = !running;
+    sizeOverlay(); updateUndo();
+  }
+  async function setMode(m) {
+    if (S.mode === m) return;
+    S.mode = m; applySettings(); applyMode();
+    const tr = stream && stream.getVideoTracks()[0];
+    if (tr) { try { await tr.applyConstraints({ width: { ideal: m === 'live' ? 1920 : 3840 }, height: { ideal: m === 'live' ? 1080 : 2160 } }); } catch (e) { /* the camera keeps what it has */ } }
+    if (running) { prevTiny = null; startLoop(); chip(m === 'live' ? 'Live reading: move along the text' : 'Fit the ' + (m === 'spread' ? 'two pages' : 'page') + ' into the frame, then tap the shutter', 4000); }
+  }
+  document.querySelectorAll('#modeSeg button').forEach(b => { b.onclick = () => setMode(b.dataset.m); });
+  $('autoBtn').onclick = () => { S.auto = !S.auto; steady = 0; armed = true; applySettings(); applyMode(); chip(S.auto ? 'Auto: hold still over a page and it is captured; move or turn the page for the next one' : 'Auto shutter off', 4000); };
+
+  // torch, where the camera has one
+  let torchOn = false;
+  function torchInit() {
+    const tr = stream && stream.getVideoTracks()[0]; let ok = false;
+    try { ok = !!(tr && tr.getCapabilities && tr.getCapabilities().torch); } catch (e) { /* ignore */ }
+    torchOn = false; $('torch').hidden = !ok; $('torch').setAttribute('aria-pressed', 'false');
+  }
+  $('torch').onclick = async () => {
+    const tr = stream && stream.getVideoTracks()[0]; if (!tr) return;
+    try { await tr.applyConstraints({ advanced: [{ torch: !torchOn }] }); torchOn = !torchOn; $('torch').setAttribute('aria-pressed', String(torchOn)); $('torch').style.background = torchOn ? '#ffe28a' : ''; }
+    catch (e) { chip('The flashlight is not available', 2500); }
+  };
+
+  // undo of the last still scans
+  const undoStack = [];
+  const snapshot = () => JSON.stringify({ doc: merger.doc.map(e => Object.assign({}, slim(e))), marks, ban: merger.ban, nextId: merger.nextId, cover: null });
+  function updateUndo() { $('undoScan').hidden = !undoStack.length; }
+  function pushUndo() { undoStack.push(snapshot()); if (undoStack.length > 6) undoStack.shift(); updateUndo(); }
+  $('undoScan').onclick = () => {
+    const sn = undoStack.pop(); if (!sn) return;
+    const st = JSON.parse(sn);
+    merger.doc = st.doc; merger.pending.length = 0; merger.lastVisible = []; merger.pageVotes.clear(); merger.hint = 0; merger.ban = st.ban || []; merger.nextId = st.nextId;
+    marks = st.marks.filter(id => docIndex(id) >= 0); curId = null; curSet = new Set(); framePage = lastPage = null;
+    renderReader(); persist(); updateUndo(); chip('Last scan undone', 2500);
+  };
+
+  // document filter: flatten uneven light and shadows, whiten the paper, darken the print (what scanner apps call a "document" filter)
+  function enhance(src) {
+    const W = src.width, H = src.height, out = document.createElement('canvas'); out.width = W; out.height = H;
+    const ox = out.getContext('2d', { willReadFrequently: true });
+    ox.drawImage(src, 0, 0);
+    const im = ox.getImageData(0, 0, W, H), d = im.data, n = W * H;
+    const gr = new Uint8Array(n);
+    for (let i = 0, j = 0; j < n; i += 4, j++) gr[j] = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
+    const sw = Math.max(8, Math.round(W / 12)), sh = Math.max(8, Math.round(H / 12)), small = new Float32Array(sw * sh);
+    for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {                        // paper level of each block = a high percentile-like value (max of block means)
+      const x0 = Math.floor(x * W / sw), x1 = Math.max(x0 + 1, Math.floor((x + 1) * W / sw)), y0 = Math.floor(y * H / sh), y1 = Math.max(y0 + 1, Math.floor((y + 1) * H / sh));
+      let mx = 0; for (let yy = y0; yy < y1; yy += 2) for (let xx = x0; xx < x1; xx += 2) { const v = gr[yy * W + xx]; if (v > mx) mx = v; }
+      small[y * sw + x] = mx;
+    }
+    const dil = new Float32Array(sw * sh);                                              // grow the maxima so thick print never darkens the paper estimate
+    for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
+      let m = 0; for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) { const yy = y + dy, xx = x + dx; if (yy >= 0 && yy < sh && xx >= 0 && xx < sw) m = Math.max(m, small[yy * sw + xx]); }
+      dil[y * sw + x] = m;
+    }
+    const bc = document.createElement('canvas'); bc.width = sw; bc.height = sh;
+    const bx = bc.getContext('2d'), bi = bx.createImageData(sw, sh);
+    for (let k = 0; k < sw * sh; k++) { const v = Math.max(60, dil[k]); bi.data[k * 4] = bi.data[k * 4 + 1] = bi.data[k * 4 + 2] = v; bi.data[k * 4 + 3] = 255; }
+    bx.putImageData(bi, 0, 0);
+    const bg = document.createElement('canvas'); bg.width = W; bg.height = H;
+    const bgx = bg.getContext('2d', { willReadFrequently: true }); bgx.imageSmoothingEnabled = true; bgx.imageSmoothingQuality = 'high'; bgx.drawImage(bc, 0, 0, W, H);
+    const bd = bgx.getImageData(0, 0, W, H).data;
+    for (let i = 0, j = 0; j < n; i += 4, j++) {
+      let v = gr[j] * 255 / bd[i];
+      v = (v - 70) * 255 / 150; v = v < 0 ? 0 : v > 255 ? 255 : v;
+      d[i] = d[i + 1] = d[i + 2] = v;
+    }
+    ox.putImageData(im, 0, 0);
+    return out;
+  }
+
+  /** x of the fold of a two-page picture, as a fraction of its width: the middle of the widest text-free band near the centre. */
+  function findGutter(src) {
+    const w = 400, h = Math.max(20, Math.round(src.height * w / src.width)), c = document.createElement('canvas'); c.width = w; c.height = h;
+    const x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(src, 0, 0, w, h);
+    const px = x.getImageData(0, 0, w, h).data, act = new Float32Array(w), P = new Float32Array(w + 1);
+    for (let y = 0; y < h; y++) {
+      const g = i => (px[(y * w + i) * 4] * 77 + px[(y * w + i) * 4 + 1] * 150 + px[(y * w + i) * 4 + 2] * 29) >> 8;
+      P[0] = 0; for (let i = 0; i < w; i++) P[i + 1] = P[i] + g(i);
+      for (let i = 0; i < w; i++) { const a = Math.max(0, i - 10), b = Math.min(w, i + 11), mean = (P[b] - P[a]) / (b - a); if (g(i) < mean - 22) act[i]++; }
+    }
+    const sm = new Float32Array(w); for (let i = 0; i < w; i++) { let t = 0, k = 0; for (let j = Math.max(0, i - 3); j <= Math.min(w - 1, i + 3); j++) { t += act[j]; k++; } sm[i] = t / k / h; }
+    const band = []; for (let i = Math.round(w * 0.2); i < Math.round(w * 0.8); i++) band.push(sm[i]);
+    const med = band.slice().sort((a, b) => a - b)[band.length >> 1] || 0, thr = Math.max(0.012, med * 0.25);
+    let best = null, run = null;
+    for (let i = Math.round(w * 0.33); i <= Math.round(w * 0.67); i++) {
+      if (sm[i] < thr) { if (!run) run = { a: i, b: i }; run.b = i; if (!best || run.b - run.a > best.b - best.a) best = { a: run.a, b: run.b }; } else run = null;
+    }
+    if (!best) return 0.5;
+    return ((best.a + best.b) / 2 + 0.5) / w;
+  }
+  function splitSpread(src) {
+    const fx = findGutter(src), gx = Math.round(src.width * fx), parts = [];
+    for (const [a, b] of [[0, gx], [gx, src.width]]) {
+      const c = document.createElement('canvas'); c.width = Math.max(8, b - a); c.height = src.height;
+      c.getContext('2d').drawImage(src, a, 0, b - a, src.height, 0, 0, c.width, c.height); parts.push(c);
+    }
+    return { parts, fold: fx };
+  }
+
+  let busyShot = false, steady = 0, armed = true;
+  function flash() { const f = $('flash'); f.classList.add('on'); requestAnimationFrame(() => requestAnimationFrame(() => f.classList.remove('on'))); }
+  /** Read one picture (a page or a spread) as a single reliable look and add it to the book. */
+  async function scanStill(src, opts) {
+    pushUndo();
+    const pages = opts.spread ? splitSpread(src).parts : [src];
+    let added = 0, known = 0, pgs = [];
+    for (let i = 0; i < pages.length; i++) {
+      chip((pages.length > 1 ? 'Reading page ' + (i + 1) + ' of 2\u2026' : 'Reading\u2026'), 1);
+      const work = S.filter !== false ? enhance(pages[i]) : pages[i];
+      const lines = await recognizeLines(work);
+      merger.need = 1;
+      const before = merger.doc.filter(e => e.page == null).length;
+      let r; try { r = merger.push(lines, { allowPartial: true }); } finally { merger.need = 3; }
+      try {
+        const whole = { x: 0, y: 0, w: work.width, h: work.height };
+        const cands = (await readPageStrips(work, whole)).concat(await readCornerDigits(work, whole));
+        cands.filter(c2 => c2.conf >= 55).forEach(c2 => { const q = applyPageSeen(c2, true); if (q.status === 'added' || q.status === 'known') pgs.push(c2.n); });
+      } catch (e) { /* page numbers are optional */ }
+      handle(r, { kind: 'still' }, true);
+      added += merger.doc.filter(e => e.page == null).length - before; known += r.known || 0;
+    }
+    pgs = [...new Set(pgs)];
+    if (!added && !known) { undoStack.pop(); updateUndo(); chip('No text found. Check the light and the frame, then try again.', 5000); return; }
+    updateUndo(); curSet = new Set(); renderReader(); persist();
+    chip((added ? added + ' new line' + (added > 1 ? 's' : '') : 'Nothing new') + (known ? ' \u00b7 ' + known + ' known' : '') + (pgs.length ? ' \u00b7 page ' + pgs.join(' + ') : ' \u00b7 no page number seen (tap a paragraph \u2192 Page no.)'), 6000);
+    note(added ? 'Captured ' + added + ' new lines' : 'Nothing new in this capture');
+  }
+  async function captureStill() {
+    if (locked) { chip('Text is locked. Tap the lock to scan again.', 3000); return; }
+    const vw = video.videoWidth, vh = video.videoHeight;
+    if (!running || !vw) return;
+    if (busyShot) { chip('Still reading the previous capture\u2026', 1500); return; }
+    busyShot = true; $('shutter').disabled = true; flash();
+    try {
+      const g = liveGeom(vw, vh), c = g.crop, k = Math.min(1, (S.mode === 'spread' ? 3600 : 2200) / c.w);
+      const src = document.createElement('canvas'); src.width = Math.round(c.w * k); src.height = Math.round(c.h * k);
+      src.getContext('2d').drawImage(video, c.x, c.y, c.w, c.h, 0, 0, src.width, src.height);
+      await scanStill(src, { spread: S.mode === 'spread' });
+    } catch (e) { chip('Capture failed: ' + (e && e.message ? e.message : e), 5000); }
+    busyShot = false; $('shutter').disabled = !running; armed = false; steady = 0; prevTiny = null;
+  }
+  $('shutter').onclick = captureStill;
+  /** Still modes: watch the picture for the Auto shutter (steady for ~1 s, then wait until the page is moved or turned). */
+  async function stillLoop(gen) {
+    if (!running || gen !== loopGen || S.mode === 'live') return;
+    try {
+      if (video.videoWidth && !sheetOpen() && !bookOpenNow() && !busyShot) {
+        const m = motion();
+        if (!armed) { if (m > 7) { armed = true; steady = 0; } }
+        else if (S.auto) {
+          if (m < 2.5) steady += 150; else steady = 0;
+          if (steady >= 1000) { steady = 0; captureStill(); }
+          else if (steady > 300) chip('Hold steady\u2026', 400);
+        }
+      }
+    } catch (e) { /* keep watching */ }
+    setTimeout(() => stillLoop(gen), 150);
+  }
+
   // ---------- photo mode (one page per photo) ----------
   async function onPhoto(ev) {
-    const f = ev.target.files && ev.target.files[0]; ev.target.value = '';
-    if (!f) return;
+    const files = [...(ev.target.files || [])]; ev.target.value = '';
+    if (!files.length) return;
     if (locked) { chip('Text is locked. Tap the lock to scan again.', 3000); return; }
-    running = false; $('toggle').textContent = 'Start';
+    running = false; loopGen++; $('toggle').textContent = 'Start'; $('shutter').disabled = true;
     if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
     video.hidden = true; $('empty').hidden = true; $('app').classList.add('cam');
+    const spread = S.mode === 'spread';
     try {
-      chip('Reading photo\u2026', 1);
-      const bmp = await createImageBitmap(f);
-      const k = Math.min(1, 1800 / bmp.width);
-      oc.width = Math.round(bmp.width * k); oc.height = Math.round(bmp.height * k);
-      octx2.drawImage(bmp, 0, 0, oc.width, oc.height);
-      photo.src = oc.toDataURL('image/jpeg', 0.7); photo.hidden = false;
-      const lines = await recognizeLines(oc);
-      merger.need = 1;                      // a single photo is one look: confirm at once
-      const before = merger.doc.filter(e => e.page == null).length;
-      const r = merger.push(lines, { allowPartial: true });
-      merger.need = 3;
-      try {
-        const whole = { x: 0, y: 0, w: oc.width, h: oc.height };
-        const cands = (await readPageStrips(oc, whole)).concat(await readCornerDigits(oc, whole));
-        cands.filter(c2 => c2.conf >= 55).forEach(c2 => applyPageSeen(c2, true));   // one photo is one look
-      } catch (e) { /* strips are optional */ }
-      const W = ov.width, H = ov.height, s = Math.min(W / oc.width, H / oc.height);
-      handle(r, { kind: 'photo', k: 1, cx: 0, cy: 0, s, ox: (W - oc.width * s) / 2, oy: (H - oc.height * s) / 2 }, true);
-      const added = merger.doc.filter(e => e.page == null).length - before;
-      note(added ? 'Added ' + added + ' new line' + (added > 1 ? 's' : '') : 'Nothing new: already in your text');
-      chip('Photo read \u00b7 ' + added + ' new lines' + (r.known ? ' \u00b7 ' + r.known + ' already known' : ''), 5000);
+      for (let n = 0; n < files.length; n++) {
+        chip('Reading photo' + (files.length > 1 ? ' ' + (n + 1) + ' of ' + files.length : '') + '\u2026', 1);
+        let bmp; try { bmp = await createImageBitmap(files[n], { imageOrientation: 'from-image' }); } catch (e) { bmp = await createImageBitmap(files[n]); }
+        const k = Math.min(1, (spread ? 3600 : 2400) / bmp.width), c = document.createElement('canvas');
+        c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+        c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+        const pv = document.createElement('canvas'); const pk = Math.min(1, 900 / c.width); pv.width = Math.round(c.width * pk); pv.height = Math.round(c.height * pk);
+        pv.getContext('2d').drawImage(c, 0, 0, pv.width, pv.height); photo.src = pv.toDataURL('image/jpeg', 0.7); photo.hidden = false;
+        await scanStill(c, { spread });
+      }
       setTimeout(() => { if (!running) { photo.hidden = true; $('app').classList.remove('cam'); } }, 9000);
     } catch (e) {
       merger.need = 3; chip('Could not read photo: ' + (e && e.message ? e.message : e), 6000);
@@ -1187,9 +1444,9 @@
   // ---------- boot ----------
   applySettings(); updateTidyUI();
   if (locked) setLock(true);
-  sizeOverlay();
+  applyMode();
   renderReader();
   if (pos != null) { const el = spans.get(pos); if (el) textPane.scrollTop += el.getBoundingClientRect().top - (textPane.getBoundingClientRect().top + 4); }
   if (merger.doc.length) chip('Saved text: ' + merger.doc.filter(e => e.page == null).length + ' lines. Show the page to continue.');
-  window.__rl = { merger, renderReader, S };   // handy for debugging in the console
+  window.__rl = { merger, renderReader, S, enhance, findGutter, splitSpread, scanStill };   // handy for debugging in the console
 })();

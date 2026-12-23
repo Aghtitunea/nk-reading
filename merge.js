@@ -106,8 +106,50 @@
       this.pageVotes = new Map();     // page numbers seen in the top/bottom strips, waiting for confirmation
       this.lastVisible = [];          // text entries seen in the latest frame, top to bottom
       this.orderVotes = new Map();    // proposed re-orderings, confirmed by a second look
+      this.ban = opts.ban || [];      // normalised texts of lines the reader deleted by hand: never added again
       this.changed = 0;               // bumped whenever stored text or order changes (the app uses it to know when things have settled)
     }
+
+
+    // ---- manual corrections by the reader ----
+    _idx(id) { return this.doc.findIndex(e => e.id === id); }
+    /** Replace the wording of the lines `ids` (in book order) by `texts`; extra texts are inserted after the last line, missing ones are removed. */
+    editLines(ids, texts) {
+      const es = ids.map(id => this.doc[this._idx(id)]).filter(e => e && e.page == null);
+      texts = texts.map(t => clean(t)).filter(Boolean);
+      if (!es.length || !texts.length) return false;
+      es.forEach((e, i) => {
+        if (i < texts.length) { e.text = texts[i]; e.n = norm(texts[i]); e.man = true; e.vars = null; e.conf = 100; }
+      });
+      if (texts.length > es.length) {
+        let at = this._idx(es[es.length - 1].id) + 1;
+        for (const t of texts.slice(es.length)) { const src = es[es.length - 1]; this.doc.splice(at++, 0, { id: this.nextId++, text: t, n: norm(t), conf: 100, man: true, wh: src.wh, ind: src.ind, hh: src.hh, cen: src.cen }); }
+      }
+      if (texts.length < es.length) this.removeIds(es.slice(texts.length).map(e => e.id), false);
+      this.changed++; return true;
+    }
+    removeIds(ids, ban) {
+      for (const id of ids) {
+        const i = this._idx(id); if (i < 0) continue;
+        const e = this.doc[i];
+        if (ban !== false && e.page == null && e.n && e.n.length >= 4) this.ban.push(e.n);
+        this.doc.splice(i, 1);
+      }
+      if (this.ban.length > 300) this.ban.splice(0, this.ban.length - 300);
+      this.lastVisible = this.lastVisible.filter(e => this.doc.includes(e)); this.hint = 0; this.changed++;
+    }
+    setRole(ids, role) { for (const id of ids) { const e = this.doc[this._idx(id)]; if (e && e.page == null) { if (role) e.role = role; else delete e.role; } } this.changed++; }
+    setBreak(id, v) { const e = this.doc[this._idx(id)]; if (e) { if (v) e.brk = v; else delete e.brk; this.changed++; } }
+    /** Put page marker n before line `id` (edge 'top') or after it (edge 'bottom'). An existing marker with the same number is moved. */
+    putPage(n, edge, id) {
+      n = Math.round(n); if (!(n > 0 && n < 10000)) return null;
+      const old = this.doc.findIndex(e => e.page === n); if (old >= 0) this.doc.splice(old, 1);
+      let i = this._idx(id); if (i < 0) return null;
+      if (edge !== 'top') i++;
+      const e = { id: this.nextId++, text: String(n), n: 'page ' + n, conf: 100, page: n, edge: edge === 'top' ? 'top' : 'bottom', man: true };
+      this.doc.splice(i, 0, e); this.pageVotes.clear(); this.changed++; return e;
+    }
+    renumberPage(id, n) { const e = this.doc[this._idx(id)]; if (!e || e.page == null || !(n > 0 && n < 10000)) return false; e.page = Math.round(n); e.text = String(e.page); e.n = 'page ' + e.page; e.man = true; this.changed++; return true; }
 
     /** The lines that belong to the page marker at doc[i]: the run before a footer number, or the run after a header number. */
     _unit(i) {
@@ -229,6 +271,7 @@
         const pg = pageNumber(text);
         const n = pg != null ? 'page ' + pg : norm(text);
         if (pg == null && n.length < 4) continue;
+        if (pg == null && this.ban.length && this.ban.some(b => sim(b, n) >= 0.9)) continue;
         if (l.conf != null && l.conf < (pg != null ? 40 : this.minConf)) continue;
         const partial = !!l.partial;
         keep.push({
@@ -268,7 +311,8 @@
         if (m) {
           used.add(m.i);
           const e = this.doc[m.i];
-          if (!k.partial && m.rel === 'full') {
+          if (e.man && e.page == null) { /* corrected by hand: scans never overwrite it */ }
+          else if (!k.partial && m.rel === 'full') {
             e.text = k.text; e.n = k.n; e.conf = k.conf; e.wh = k.wh; e.ind = k.ind; e.vars = null; this.changed++;
           } else if (!k.partial && m.rel === 'eq' && e.page == null) {
             this._reading(e, k);
@@ -400,11 +444,12 @@
   const digitless = t => norm(t).replace(/\d+/g, '').replace(/\s+/g, ' ').trim();
   /** Set of entry ids that are running headers: always the topmost line when seen, short, with a gap below; or repeating such lines. */
   function runningHeaders(doc) {
-    const cand = doc.filter(e => e.page == null && e.t1 > 0 && !(e.nt > 1) && e.text.length <= 70);
+    const cand = doc.filter(e => e.page == null && !e.role && e.t1 > 0 && !(e.nt > 1) && e.text.length <= 70);
     const out = new Set();
     const whs = doc.filter(e => e.page == null && e.wh != null && isFinite(e.wh)).map(e => e.wh), W = whs.length >= 4 ? pct(whs, 0.8) : null;
     const shortLine = e => !W || e.wh == null || e.wh < 0.75 * W;                 // a header is shorter than a full text line
-    for (const e of cand) if (!(e.nt > 0) && !(e.hh >= 1.3) && e.gd != null && e.gd >= 1.4 && shortLine(e)) out.add(e.id);
+    for (const e of doc) if (e.role === 'run' && e.page == null) out.add(e.id);
+    for (const e of cand) if (!e.role && !(e.nt > 0) && !(e.hh >= 1.3) && e.gd != null && e.gd >= 1.4 && shortLine(e)) out.add(e.id);
     for (let i = 0; i < cand.length; i++) for (let j = i + 1; j < cand.length; j++) {
       const a = cand[i], b = cand[j];
       if (sim(digitless(a.text), digitless(b.text)) >= 0.88 && digitless(a.text).length >= 3 && shortLine(a) && shortLine(b)) { out.add(a.id); out.add(b.id); }
@@ -412,6 +457,7 @@
     return out;
   }
   function isHeading(e) {
+    if (e.role) return e.role === 'head';                                                        // the reader's own decision wins
     const t = e.text.trim(); if (t.length < 2 || t.length > 90) return false;
     const letters = t.replace(/[^\p{L}]/gu, ''), upper = letters.replace(/[^\p{Lu}]/gu, '');
     const caps = letters.length >= 3 && upper.length / letters.length >= 0.85;
@@ -451,6 +497,7 @@
         brk = (ended && (indent || shortBy(prev, 0.72) || dialogue)) ||
           (shortBy(prev, 0.45) && startsUp && !/[,;]\s*$/.test(prev.text) && !/\p{L}[-\u2010\u2011]$/u.test(prev.text));
         if (brk && /^\p{Ll}/u.test(text)) brk = false;      // a lowercase start continues the sentence
+        if (e.brk === 'split') brk = true; else if (e.brk === 'join') brk = false;       // the reader's own decision wins
       }
       if (brk) { cur = { segs: [] }; out.push(cur); }
       const last = cur.segs[cur.segs.length - 1];

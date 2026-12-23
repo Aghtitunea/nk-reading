@@ -41,3 +41,15 @@ Tests: `node test/merge.test.js`, `node test/epub.test.js`.
 - **Read aloud**: tap a paragraph → "Read from here" / "Bookmark". The player has previous, pause/resume, next and stop (granularity is a paragraph).
 - **Cover photo**: Book sheet → take or choose a picture, crop to 2:3 (drag, pinch or slider, rotate), stored in the EPUB as the cover image.
 - **Lock** (🔓/🔒): stops recognition completely so the text stays as it is; persists across reloads. After ~25 s without any change the app suggests it.
+
+## Round 5: capture modes and manual corrections
+
+Open the camera pane (Start) and pick a mode at its top left:
+
+- **Live**: the continuous reading that existed before.
+- **Page**: fit one whole page into the portrait frame and tap the shutter. One sharp look instead of voting over many frames, with the camera asked for its highest resolution.
+- **Spread**: two facing pages in one shot. The fold is found automatically (the middle of the widest text-free band near the centre), each half is read as its own page, left first, and both page numbers are read from their own corners.
+- **Auto** (Page and Spread): captures by itself when the picture has been steady for about a second, then waits until you move the phone or turn the page. **Undo** removes the last capture, the 🔦 button switches the flashlight where the camera has one.
+- **Clean-up filter** (Settings, on by default) flattens shadows and whitens the paper before reading, like the "document" filter of scanner apps. Photos from the gallery (several at once are fine) use the same path and respect the chosen mode.
+
+Tap any line for its menu: Read from here, Bookmark, **Page no.** (type the number; it can be the last or the first paragraph of that page), **Heading** / Not heading, **Header** (mark as running header), **Edit** (corrected lines are never overwritten by later scans), **Split here** / **Join up** (paragraph breaks), **Delete** (the line is remembered and never comes back from a scan). Tap a page divider to change its number or remove it; tap a running header to turn it back into text. Your decisions win over the automatic heuristics and are saved in the book (and in the EPUB state).
