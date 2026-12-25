@@ -55,3 +55,7 @@ Open the camera pane (Start) and pick a mode at its top left:
 Tap any line for its menu: Read from here, Bookmark, **Page no.** (type the number; it can be the last or the first paragraph of that page), **Heading** / Not heading, **Header** (mark as running header), **Edit** (corrected lines are never overwritten by later scans), **Split here** / **Join up** (paragraph breaks), **Delete** (the line is remembered and never comes back from a scan). Tap a page divider to change its number or remove it; tap a running header to turn it back into text. Your decisions win over the automatic heuristics and are saved in the book (and in the EPUB state).
 
 Layout: with the camera pane open, ⤢ in its corner makes the camera fill the screen over the text; ⤢ in the thin status line above the text makes the text fill the screen over the camera. The camera keeps reading in both cases; tap again to return to the split view. The choice is remembered.
+
+## ElevenLabs voice
+
+On a plain web address (GitHub Pages), Settings has a field for your own ElevenLabs API key and a choice of two voices. The key is stored only in this browser and sent only to api.elevenlabs.io; read-aloud falls back to the device voice if it fails. The Claude artifact blocks that connection, so the field is not shown there.

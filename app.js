@@ -801,9 +801,70 @@
       synth.speak(u);
     });
   }
+  // ElevenLabs with the person's own key: only on a plain web address (the Claude page blocks other hosts).
+  let xiCtx = null, xiHalt = null;
+  const xiCache = new Map();           // replaying a paragraph in this session does not spend credits again
+  const xiOn = () => !self.claude && !!store.get('rl.xikey', '');
+  function xiPrime() {                 // must run inside the tap, or phones refuse to play sound later
+    const C = self.AudioContext || self.webkitAudioContext;
+    if (!xiOn() || !C) return;
+    xiCtx = xiCtx || new C(); xiCtx.resume().catch(() => {});
+  }
+  async function xiSpeak(text, two, token) {
+    const voice = store.get('rl.xivoice', 'bF7C2fCv7Zf30iT84wZ1'), speed = Math.min(1.2, Math.max(0.7, S.rate));
+    const id = [voice, speed, two, text].join('|');
+    let buf = xiCache.get(id);
+    if (!buf) {
+      const ctl = new AbortController(); xiHalt = () => ctl.abort();
+      const res = await fetch('https://api.elevenlabs.io/v1/text-to-speech/' + encodeURIComponent(voice), {
+        method: 'POST', signal: ctl.signal,
+        headers: { 'content-type': 'application/json', 'xi-api-key': store.get('rl.xikey', '') },
+        body: JSON.stringify({ text, model_id: 'eleven_flash_v2_5', language_code: two, voice_settings: { speed } }),
+      });
+      if (!res.ok) throw Object.assign(new Error('ElevenLabs ' + res.status), { status: res.status });
+      buf = await xiCtx.decodeAudioData(await res.arrayBuffer());
+      xiCache.set(id, buf);
+      if (xiCache.size > 30) xiCache.delete(xiCache.keys().next().value);
+    }
+    if (token.stop) return;
+    await new Promise(done => {
+      const src = xiCtx.createBufferSource(); src.buffer = buf; src.connect(xiCtx.destination); src.onended = done;
+      xiHalt = () => { try { src.stop(); } catch (e) { /* already stopped */ } done(); };
+      src.start();
+    });
+  }
+  function refreshXi() {
+    const web = !self.claude, has = !!store.get('rl.xikey', '');
+    $('xiRow').hidden = $('xiVoiceRow').hidden = $('xiClear').hidden = !web;
+    $('xiKey').value = has ? '************' : '';
+    $('xiVoice').value = store.get('rl.xivoice', 'bF7C2fCv7Zf30iT84wZ1');
+    $('xiText').textContent = web
+      ? 'With a key, read-aloud uses ElevenLabs: the text is sent to api.elevenlabs.io and spends your credits. The key is stored only in this browser. Use a key limited to Text to Speech, with a credit limit. '
+      : 'ElevenLabs voice needs this app on its own web address: this Claude page blocks the connection, so there is no key field here.';
+  }
+  $('xiKey').onchange = e => {
+    const v = e.target.value.trim();
+    if (!/^\*+$/.test(v)) store.set('rl.xikey', v);
+    stopReading(); refreshXi();
+  };
+  $('xiVoice').onchange = e => { store.set('rl.xivoice', e.target.value); stopReading(); };
+  $('xiClear').onclick = () => { store.set('rl.xikey', ''); xiCache.clear(); stopReading(); refreshXi(); };
   async function speakText(text, token, lang) {
     const L = LANGS[lang || S.lang];
     const chunks = chunkText(text, 1500); let i = 0;
+    if (xiOn() && xiCtx && !token.xiFailed) {
+      for (; i < chunks.length; i++) {
+        if (token.stop) return;
+        try { await xiSpeak(chunks[i], L.two, token); }
+        catch (e) {
+          if (token.stop) return;
+          token.xiFailed = true;
+          chip(e && e.status === 401 ? 'ElevenLabs refused the key, using the device voice' : 'ElevenLabs is unavailable, using the device voice', 5000);
+          break;
+        }
+      }
+      if (i >= chunks.length) return;
+    }
     // Claude's own voice first (far better than the device voices); the device voice is only the fallback
     if (claudeTTS && S.engine !== 'device' && !token.claudeFailed) {
       for (; i < chunks.length; i++) {
@@ -837,6 +898,7 @@
   function stopReading(keep) {
     if (reading) reading.stop = true;
     reading = null;
+    if (xiHalt) { xiHalt(); xiHalt = null; }
     try { if (synth) synth.cancel(); } catch (e) { /* ignore */ }
     try { if (claudeTTS) claudeTTS.stop(); } catch (e) { /* ignore */ }
     sayIdx = -1; if (!keep) { paused = false; readIdx = -1; } setSpeakUI(false); markLines();
@@ -848,6 +910,7 @@
   async function startReading(from) {
     if (!paraEls.length) { chip('Nothing to read yet', 2500); return; }
     stopReading();
+    xiPrime();
     const token = { stop: false }; reading = token; paused = false; setSpeakUI(true);
     try {
       for (let i = Number.isInteger(from) ? Math.max(0, Math.min(paraEls.length - 1, from)) : readStartIndex(); i < paraEls.length && !token.stop; i++) {
@@ -1455,7 +1518,7 @@
   $('file').onchange = onPhoto; $('file2').onchange = onPhoto;
 
   // ---------- boot ----------
-  applySettings(); updateTidyUI();
+  applySettings(); updateTidyUI(); refreshXi();
   if (locked) setLock(true);
   applyMode(); applyLayout();
   renderReader();
